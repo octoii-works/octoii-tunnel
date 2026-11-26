@@ -4,8 +4,11 @@ description = "Blind datagram relay for Octoii Tunnel, hosted on Cloudflare or a
 version = "0.0.1"
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
-publish.workspace = true
+license-file = "../../LICENSE"
+repository = "https://github.com/octoii-works/octoii-tunnel"
+readme = "README.md"
+publish = ["crates-io"]
+exclude = ["/tests"]
 
 [lints]
 workspace = true
