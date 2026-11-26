@@ -4,7 +4,9 @@ description = "Key-addressed peer-to-peer QUIC sessions over direct, relay, and 
 version = "0.0.1"
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license-file.workspace = true
+repository.workspace = true
+readme.workspace = true
 publish.workspace = true
 
 [lints]
@@ -16,7 +18,7 @@ h3-transport = []
 [dependencies]
 bytes = "1.12.1"
 futures-util = "0.3.34"
-net = { package = "iroh", version = "1.5.0", default-features = false, features = ["tls-ring", "unstable-custom-transports"] }
+net = { package = "octoii-net", version = "1.5.0", default-features = false, features = ["tls-ring", "unstable-custom-transports"] }
 net-base = { package = "iroh-base", version = "1.5.0", default-features = false, features = ["key"] }
 net-relay = { package = "iroh-relay", version = "1.5.0", default-features = false }
 n0-watcher = "1.0.1"
@@ -32,7 +34,7 @@ zeroize = { version = "1.9.1", features = ["derive"] }
 
 # What a machine's network gives that a browser's does not: mappings of its router's ports, and the fast datapath.
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
-net = { package = "iroh", version = "1.5.0", default-features = false, features = ["tls-ring", "portmapper", "fast-apple-datapath", "unstable-custom-transports"] }
+net = { package = "octoii-net", version = "1.5.0", default-features = false, features = ["tls-ring", "portmapper", "fast-apple-datapath", "unstable-custom-transports"] }
 getrandom = "0.4.3"
 str0m = { version = "0.25.0", default-features = false, features = ["rust-crypto"] }
 tempfile = "3.27.0"
@@ -61,7 +63,7 @@ web-sys = { version = "0.3.107", features = [
 ] }
 
 [dev-dependencies]
-net = { package = "iroh", version = "1.5.0", features = ["test-utils"] }
+net = { package = "octoii-net", version = "1.5.0", features = ["test-utils"] }
 postcard = { version = "1.1.3", features = ["alloc"] }
 serde_json = "1.0"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "time"] }

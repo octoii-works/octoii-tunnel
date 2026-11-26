@@ -1417,19 +1417,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "h3"
-version = "0.0.8"
-source = "git+https://github.com/hyperium/h3?rev=43745ad87e95b0c035ac9c547aad467303213425#43745ad87e95b0c035ac9c547aad467303213425"
-dependencies = [
- "bytes",
- "fastrand",
- "futures-util",
- "http",
- "pin-project-lite",
- "tokio",
-]
-
-[[package]]
 name = "hash32"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1811,60 +1798,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "791930b43c0d5973160d90a8f3894509f2b273430f5c5c73b668636d0287c5c0"
 
 [[package]]
-name = "iroh"
-version = "1.5.0"
-source = "git+https://github.com/octoii-works/iroh?rev=82a699efd86a4f7194f7dbc1c50d1d7a21650b84#82a699efd86a4f7194f7dbc1c50d1d7a21650b84"
-dependencies = [
- "axum",
- "backon",
- "blake3",
- "bytes",
- "cfg_aliases",
- "ctutils",
- "data-encoding",
- "derive_more",
- "ed25519-dalek",
- "futures-util",
- "getrandom 0.4.3",
- "http",
- "ipnet",
- "iroh-base",
- "iroh-dns",
- "iroh-metrics",
- "iroh-relay",
- "n0-error",
- "n0-future",
- "n0-watcher",
- "netwatch",
- "noq",
- "noq-proto",
- "noq-udp",
- "papaya",
- "pin-project",
- "portable-atomic",
- "portmapper",
- "rand 0.10.3",
- "reqwest",
- "rustc-hash",
- "rustls",
- "rustls-pki-types",
- "serde",
- "simple-dns 0.13.1",
- "smallvec",
- "strum",
- "time",
- "tokio",
- "tokio-stream",
- "tokio-util",
- "tracing",
- "url",
- "wasm-bindgen-futures",
-]
-
-[[package]]
 name = "iroh-base"
 version = "1.5.0"
-source = "git+https://github.com/octoii-works/iroh?rev=82a699efd86a4f7194f7dbc1c50d1d7a21650b84#82a699efd86a4f7194f7dbc1c50d1d7a21650b84"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eff8f9146946feac461ef2e5fcf7b4b795eff44958ef6faa85cba3cecea62ab3"
 dependencies = [
  "curve25519-dalek",
  "data-encoding",
@@ -1883,7 +1820,8 @@ dependencies = [
 [[package]]
 name = "iroh-dns"
 version = "1.5.0"
-source = "git+https://github.com/octoii-works/iroh?rev=82a699efd86a4f7194f7dbc1c50d1d7a21650b84#82a699efd86a4f7194f7dbc1c50d1d7a21650b84"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2cf4ac424ab7e13357c7bff7b6320b865e6ffc2320d726b58d1c8162f52a1406"
 dependencies = [
  "arc-swap",
  "cfg_aliases",
@@ -1900,19 +1838,6 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
-]
-
-[[package]]
-name = "iroh-h3"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "810463f9e37f247a768ab9a9e67917fa8130901e9021e0d0063dd86531692ae1"
-dependencies = [
- "bytes",
- "futures",
- "h3",
- "iroh",
- "tokio-util",
 ]
 
 [[package]]
@@ -1953,7 +1878,8 @@ dependencies = [
 [[package]]
 name = "iroh-relay"
 version = "1.5.0"
-source = "git+https://github.com/octoii-works/iroh?rev=82a699efd86a4f7194f7dbc1c50d1d7a21650b84#82a699efd86a4f7194f7dbc1c50d1d7a21650b84"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aef6e9c979c78b0dadf6a2aac4ff629c4ffb91ec34586275673524248dc72f55"
 dependencies = [
  "blake3",
  "bytes",
@@ -2653,6 +2579,85 @@ dependencies = [
 ]
 
 [[package]]
+name = "octoii-h3"
+version = "0.0.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "15f34fc493bea5d819c4112a23e172eee616f01673169465e1ba28911fcf1d87"
+dependencies = [
+ "bytes",
+ "fastrand",
+ "futures-util",
+ "http",
+ "pin-project-lite",
+ "tokio",
+]
+
+[[package]]
+name = "octoii-iroh-h3"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f7871cb3b932ef829ef569c19d57aaabcb0418e8b4e30fab51a25f230719bb2d"
+dependencies = [
+ "bytes",
+ "futures",
+ "octoii-h3",
+ "octoii-net",
+ "tokio-util",
+]
+
+[[package]]
+name = "octoii-net"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "131ec8a988b0a73f1431c95d1b2f753a40c3a10aa94143b35d8ddd73edf106fd"
+dependencies = [
+ "axum",
+ "backon",
+ "blake3",
+ "bytes",
+ "cfg_aliases",
+ "ctutils",
+ "data-encoding",
+ "derive_more",
+ "ed25519-dalek",
+ "futures-util",
+ "getrandom 0.4.3",
+ "http",
+ "ipnet",
+ "iroh-base",
+ "iroh-dns",
+ "iroh-metrics",
+ "iroh-relay",
+ "n0-error",
+ "n0-future",
+ "n0-watcher",
+ "netwatch",
+ "noq",
+ "noq-proto",
+ "noq-udp",
+ "papaya",
+ "pin-project",
+ "portable-atomic",
+ "portmapper",
+ "rand 0.10.3",
+ "reqwest",
+ "rustc-hash",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "simple-dns 0.13.1",
+ "smallvec",
+ "strum",
+ "time",
+ "tokio",
+ "tokio-stream",
+ "tokio-util",
+ "tracing",
+ "url",
+ "wasm-bindgen-futures",
+]
+
+[[package]]
 name = "octoii-relay"
 version = "0.0.1"
 dependencies = [
@@ -2688,13 +2693,13 @@ dependencies = [
  "bytes",
  "futures-util",
  "getrandom 0.4.3",
- "iroh",
  "iroh-base",
  "iroh-relay",
  "js-sys",
  "n0-future",
  "n0-watcher",
  "noq-udp",
+ "octoii-net",
  "postcard",
  "rustls-pki-types",
  "serde",
@@ -2717,12 +2722,12 @@ version = "0.0.1"
 dependencies = [
  "bytes",
  "futures-util",
- "h3",
  "http",
  "http-body",
  "http-body-util",
- "iroh-h3",
  "n0-future",
+ "octoii-h3",
+ "octoii-iroh-h3",
  "octoii-tunnel",
  "thiserror 2.0.21",
  "tokio",

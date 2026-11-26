@@ -10,10 +10,18 @@ The v2 test reproduced the result with independent QUIC ICE signaling. With the 
 cargo test -p octoii-tunnel --lib relay_session_moves_to_quic_ice_and_revocation_closes_both_directions -- --nocapture
 ```
 
-To reproduce with the registry packages, copy the workspace to a temporary directory, remove the three `iroh*` entries in `[patch.crates-io]`, and run the same command so Cargo resolves the registry versions. For the instrumented run, log `Event::ChannelOpen` in `ice/native.rs` and log the address after `Lookup::resolve` observes the open channel in `ice.rs`.
+To reproduce the original comparison, use commit `54d0ab2` in a temporary directory. Run the command above with that manifest, then remove the three `iroh*` entries in `[patch.crates-io]` and rerun so Cargo resolves the official registry versions. For the instrumented run, log `Event::ChannelOpen` in `ice/native.rs` and log the address after `Lookup::resolve` observes the open channel in `ice.rs`.
 
-The fork's change opens custom addresses from `AddressLookup` on existing connections. The pinned `iroh-base` and `iroh-relay` entries match the endpoint's Cargo path dependencies so callers and the endpoint share the same types. [Custom-path fix](https://github.com/octoii-works/iroh/commit/31b2c7d3f9fa333b8928a761ca7dbcd5dbbab599)
+The fork's change opens custom addresses from `AddressLookup` on existing connections. The original workspace pinned matching Iroh packages from the fork for that test. [Custom-path fix](https://github.com/octoii-works/iroh/commit/31b2c7d3f9fa333b8928a761ca7dbcd5dbbab599)
 
 ## HTTP/3 Extended CONNECT
 
-A crates.io `h3 0.0.8` probe accepted `connect-udp` and rejected `websocket` in `h3::ext::Protocol::from_str`. The HTTP/3 adapter uses `iroh-h3 0.4.0` with the pinned Hyperium revision that supports `Protocol::WEBSOCKET`. The adapter tests cover the peer SETTINGS requirement, a refused upgrade, and a WebSocket echo over Extended CONNECT. [Hyperium revision](https://github.com/hyperium/h3/tree/43745ad87e95b0c035ac9c547aad467303213425)
+A crates.io `h3 0.0.8` probe accepted `connect-udp` and rejected `websocket` in `h3::ext::Protocol::from_str`. The original tests ran against the Hyperium revision that supports `Protocol::WEBSOCKET`. The adapter tests cover the peer SETTINGS requirement, a refused upgrade, and a WebSocket echo over Extended CONNECT. [Hyperium revision](https://github.com/hyperium/h3/tree/43745ad87e95b0c035ac9c547aad467303213425)
+
+## crates.io distribution
+
+The workspace uses registry packages for the two fixes. Applications can install the framework with Cargo's normal dependency resolution.
+
+- `octoii-net 1.5.0` starts with the published `iroh 1.5.0` archive and applies the custom-path patch to `iroh/src/socket/remote_map/remote_state.rs`. It uses the official `iroh-base`, `iroh-dns`, and `iroh-relay` packages at 1.5.0. [Crate and source provenance](https://crates.io/crates/octoii-net/1.5.0)
+- `octoii-h3 0.0.8` backports the five-line WebSocket protocol identifier change in `src/ext.rs` to the official release archive. [Crate and source provenance](https://crates.io/crates/octoii-h3/0.0.8) · [Upstream commit](https://github.com/hyperium/h3/commit/154ff8d4eb939cddf8136e45cfb757d7f9e55866)
+- `octoii-iroh-h3 0.4.0` builds the upstream HTTP/3 stream adapter against the two registry packages. Its API covers HTTP/3 streams, including RFC 9220 Extended CONNECT. The core tunnel supplies QUIC datagrams through `Session`. [Crate and source provenance](https://crates.io/crates/octoii-iroh-h3/0.4.0)

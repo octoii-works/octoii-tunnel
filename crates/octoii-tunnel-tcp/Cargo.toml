@@ -4,14 +4,16 @@ description = "Named TCP service forwarding over octoii-tunnel"
 version = "0.0.1"
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license-file.workspace = true
+repository.workspace = true
+readme.workspace = true
 publish.workspace = true
 
 [lints]
 workspace = true
 
 [dependencies]
-octoii-tunnel = { path = "../octoii-tunnel" }
+octoii-tunnel = { workspace = true }
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["io-util"] }
 

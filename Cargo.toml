@@ -5,8 +5,14 @@ members = ["crates/*"]
 [workspace.package]
 edition = "2024"
 rust-version = "1.100"
-license = "MIT"
-publish = false
+license-file = "LICENSE"
+repository = "https://github.com/octoii-works/octoii-tunnel"
+readme = "README.md"
+publish = ["crates-io"]
+
+[workspace.dependencies]
+octoii-tunnel = { version = "0.0.1", path = "crates/octoii-tunnel" }
+octoii-tunnel-h3 = { version = "0.0.1", path = "crates/octoii-tunnel-h3" }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
@@ -19,15 +25,6 @@ pedantic = { level = "warn", priority = -1 }
 # Dependencies built optimized even in a debug build; our own code stays a debug build.
 [profile.dev.package."*"]
 opt-level = 2
-
-# RFC 9220 needs the WebSocket protocol identifier added after h3 0.0.8.
-[patch.crates-io]
-h3 = { git = "https://github.com/hyperium/h3", rev = "43745ad87e95b0c035ac9c547aad467303213425" }
-# The 1.5.0 fork opens a custom path when lookup yields its address mid-connection.
-# The endpoint's path dependencies share its source to keep their public types identical.
-iroh = { git = "https://github.com/octoii-works/iroh", rev = "82a699efd86a4f7194f7dbc1c50d1d7a21650b84" }
-iroh-base = { git = "https://github.com/octoii-works/iroh", rev = "82a699efd86a4f7194f7dbc1c50d1d7a21650b84" }
-iroh-relay = { git = "https://github.com/octoii-works/iroh", rev = "82a699efd86a4f7194f7dbc1c50d1d7a21650b84" }
 
 # The tunnel's WebAssembly is what a browser loads before it reaches a machine: optimized for size, linked whole.
 [profile.wasm]
