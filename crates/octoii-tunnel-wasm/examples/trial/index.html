@@ -3,21 +3,60 @@
 <title>Tunnel trial</title>
 <pre id="out">running…</pre>
 <script type="module">
-import init, { Session } from "/package/octoii_tunnel_wasm.js";
+import init, { H3Session, TunnelSession } from "/package/octoii_tunnel_wasm.js";
 const report = {};
 const at = () => performance.now();
+
+async function readEcho(stream, expected) {
+  let offset = 0;
+  let chunk;
+  while ((chunk = await stream.recv()) !== undefined) {
+    if (!chunk.every((byte, index) => byte === expected[offset + index])) {
+      throw new Error("raw stream echo differed from the sent bytes");
+    }
+    offset += chunk.length;
+  }
+  if (offset !== expected.length) {
+    throw new Error(`raw stream echoed ${offset} of ${expected.length} bytes`);
+  }
+}
+
 try {
   let t = at();
-  await init("/package/octoii_tunnel_wasm_bg.wasm");
+  await init({ module_or_path: "/package/octoii_tunnel_wasm_bg.wasm" });
   report.loaded_ms = at() - t;
+  const big = new Uint8Array(1 << 20).map((_, i) => i % 251);
   t = at();
-  const session = await Session.open("{relay}", "{machine}");
+  const raw = await TunnelSession.open("{relay}", "{machine}", "{raw_alpn}");
+  report.raw_opened_ms = at() - t;
+  report.raw_peer = raw.peer();
+  const stream = await raw.open_stream();
+  t = at();
+  await Promise.all([
+    readEcho(stream, big),
+    (async () => {
+      await stream.send(big);
+      await stream.finish();
+    })(),
+  ]);
+  report.raw_echo_ms = at() - t;
+  report.raw_path = raw.path()?.via;
+  await stream.close();
+  const waiting = await raw.open_stream();
+  const pendingRead = waiting.recv();
+  await waiting.close();
+  if (await pendingRead !== undefined) {
+    throw new Error("closing a raw stream did not end its pending read");
+  }
+  await raw.close();
+  t = at();
+  const session = await H3Session.open("{relay}", "{machine}");
   report.opened_ms = at() - t;
+  report.h3_peer = session.peer();
   t = at();
   const who = await session.request("GET", "/who", [], new Uint8Array());
   report.first_request_ms = at() - t;
   report.who = new TextDecoder().decode(who.body);
-  const big = new Uint8Array(1 << 20).map((_, i) => i % 251);
   t = at();
   const echoed = await session.request("POST", "/echo", ["content-type", "application/octet-stream"], big);
   report.megabyte_both_ways_ms = at() - t;

@@ -1,27 +1,22 @@
-//! The tunnel as WebAssembly, for a browser: a session to a machine, by the machine's key, through the machine's relay
-//! at first and then, where the browser's ICE punches through to it, over a data channel straight to it — speaking
-//! HTTP/3 to it end to end, the relay seeing nothing of what they say. Each page reaches the machine as a key of its own, made for it and kept in memory, so the tabs of one
-//! device never displace each other at the relay; the device proves who it is by its credential, in its requests, as it does
-//! to a machine on its own network. The machine's key is the one the pairing gave: no other answers as it.
+//! Browser sessions to an authenticated peer, using its relay to connect and ICE to go direct when available.
+//! Each session generates an ephemeral key. Use [`TunnelSession`] for raw streams. The default `h3` feature adds
+//! `H3Session` for HTTP/3 and WebSocket connections.
 
-use std::rc::Rc;
+#[cfg(feature = "h3")]
+mod h3;
 
-use bytes::Bytes;
-use futures_util::stream::{SplitSink, SplitStream};
-use futures_util::{SinkExt as _, StreamExt as _};
-use octoii_tunnel::{EndpointAddr, Message, Peer, PublicKey, RelayConfig, RelayUrl, SecretKey, Socket as TunnelSocket, Tunnel, Via};
+#[cfg(feature = "h3")]
+pub use h3::{Answer, H3Session, Socket};
+
+use js_sys::Uint8Array;
+use octoii_tunnel::{Keypair, Path as TunnelPath, PeerAddr, RecvStream, RelayEndpoint, SendStream, Session, Tunnel, Via};
 use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
 use wasm_bindgen::prelude::*;
 
-/// A session to a machine.
-#[wasm_bindgen]
-#[derive(Debug)]
-pub struct Session {
-    tunnel: Tunnel,
-    peer: Peer,
-}
+const RECV_CHUNK_BYTES: usize = 64 * 1024;
 
-/// The path a session sends on: `direct`, `relay` or `ice`, and its round trip in milliseconds.
+/// The current path (`direct`, `relay` or `ice`) and its round trip in milliseconds.
 #[wasm_bindgen(getter_with_clone)]
 #[derive(Debug)]
 pub struct Path {
@@ -29,157 +24,147 @@ pub struct Path {
     pub rtt_ms: f64,
 }
 
-/// A machine's answer: its status, its headers as name and value in turn, and its body.
-#[wasm_bindgen(getter_with_clone)]
-#[derive(Debug)]
-pub struct Answer {
-    pub status: u16,
-    pub headers: Vec<String>,
-    pub body: Vec<u8>,
+impl From<TunnelPath> for Path {
+    fn from(path: TunnelPath) -> Self {
+        let via = match path.via {
+            Via::Direct => "direct",
+            Via::Relay => "relay",
+            Via::Ice => "ice",
+        };
+        Self {
+            via: via.to_owned(),
+            rtt_ms: path.rtt.as_secs_f64() * 1000.0,
+        }
+    }
 }
 
 fn failed(error: impl std::fmt::Display) -> JsError {
     JsError::new(&error.to_string())
 }
 
-/// `headers`, names and values in turn, on `builder`.
-fn with_headers(mut builder: http::request::Builder, headers: &[String]) -> http::request::Builder {
-    for [name, value] in headers.as_chunks::<2>().0 {
-        builder = builder.header(name.as_str(), value.as_str());
-    }
-    builder
+async fn open_session(relay: &str, peer: &str, alpn: &[u8]) -> Result<(Tunnel, Session), JsError> {
+    let relay: RelayEndpoint = relay.parse().map_err(failed)?;
+    let peer = peer.parse().map_err(failed)?;
+    let tunnel = Tunnel::builder(Keypair::generate())
+        .relays(vec![relay.clone()])
+        .bind()
+        .await
+        .map_err(failed)?;
+    let session = tunnel.connect(PeerAddr::new(peer).with_relay(relay), alpn).await.map_err(failed)?;
+    Ok((tunnel, session))
+}
+
+/// A raw session to a peer over an application protocol selected by ALPN.
+#[wasm_bindgen]
+#[derive(Debug)]
+pub struct TunnelSession {
+    tunnel: Tunnel,
+    session: Session,
 }
 
 #[wasm_bindgen]
-impl Session {
-    /// Opens a session to the machine of the key `machine`, through its relay at `relay`, as a key made for this
-    /// session alone.
+impl TunnelSession {
+    /// Connects to `peer` through `relay` using the UTF-8 bytes of `alpn` as the protocol identifier.
     ///
     /// # Errors
-    /// Where the key or the relay is not one, or the machine cannot be reached.
-    pub async fn open(relay: String, machine: String) -> Result<Session, JsError> {
-        let relay: RelayUrl = relay.parse().map_err(failed)?;
-        let machine: PublicKey = machine.parse().map_err(failed)?;
-        let tunnel = Tunnel::builder(SecretKey::generate())
-            .relays(vec![RelayConfig::new(relay.clone(), None)])
-            .bind()
-            .await
-            .map_err(failed)?;
-        let peer = tunnel
-            .connect(EndpointAddr::new(machine).with_relay_url(relay))
-            .await
-            .map_err(failed)?;
-        Ok(Self { tunnel, peer })
+    /// If the relay or peer is invalid, or the connection fails.
+    pub async fn open(relay: String, peer: String, alpn: String) -> Result<Self, JsError> {
+        let (tunnel, session) = open_session(&relay, &peer, alpn.as_bytes()).await?;
+        Ok(Self { tunnel, session })
     }
 
-    /// The path the session sends on now; none before it has one.
+    /// Opens a bidirectional byte stream.
+    ///
+    /// # Errors
+    /// If the session can no longer open new streams.
+    pub async fn open_stream(&self) -> Result<RawStream, JsError> {
+        let (send, recv) = self.session.open_bi().await.map_err(failed)?;
+        Ok(RawStream {
+            send: Mutex::new(send),
+            recv: Mutex::new(recv),
+            closed: CancellationToken::new(),
+        })
+    }
+
+    /// The current path, if available.
     #[must_use]
     pub fn path(&self) -> Option<Path> {
-        let path = self.peer.path()?;
-        let via = match path.via {
-            Via::Direct => "direct",
-            Via::Relay => "relay",
-            Via::Ice => "ice",
-        };
-        Some(Path {
-            via: via.to_owned(),
-            rtt_ms: path.rtt.as_secs_f64() * 1000.0,
-        })
+        self.session.path().map(Path::from)
     }
 
-    /// The machine's key.
+    /// The authenticated peer's public key.
     #[must_use]
-    pub fn machine(&self) -> String {
-        self.peer.key().to_string()
+    pub fn peer(&self) -> String {
+        self.session.peer().to_string()
     }
 
-    /// Sends a request — its method, its path at the machine, its headers as name and value in turn, its body — and
-    /// gives the machine's answer.
-    ///
-    /// # Errors
-    /// Where the request is no request, or it could not be sent or answered.
-    pub async fn request(&self, method: String, path: String, headers: Vec<String>, body: Vec<u8>) -> Result<Answer, JsError> {
-        let request = with_headers(http::Request::builder().method(method.as_str()).uri(path), &headers)
-            .body(Bytes::from(body))
-            .map_err(failed)?;
-        let response = self.peer.request(request).await.map_err(failed)?;
-        let headers = response
-            .headers()
-            .iter()
-            .flat_map(|(name, value)| [name.to_string(), String::from_utf8_lossy(value.as_bytes()).into_owned()])
-            .collect();
-        Ok(Answer {
-            status: response.status().as_u16(),
-            headers,
-            body: response.into_body().to_vec(),
-        })
-    }
-
-    /// Opens a WebSocket at `path` at the machine, with `headers`, names and values in turn.
-    ///
-    /// # Errors
-    /// Where the machine refused it, or it could not be opened.
-    pub async fn socket(&self, path: String, headers: Vec<String>) -> Result<Socket, JsError> {
-        let head = with_headers(http::Request::builder(), &headers).body(()).map_err(failed)?;
-        let stream = self.peer.websocket(&path, head).await.map_err(failed)?;
-        let (sink, messages) = octoii_tunnel::socket::client(stream).await.split();
-        Ok(Socket {
-            sink: Rc::new(Mutex::new(sink)),
-            messages: Rc::new(Mutex::new(messages)),
-        })
-    }
-
-    /// Ends the session.
+    /// Closes the session and its streams.
     pub async fn close(&self) {
         self.tunnel.close().await;
     }
 }
 
-/// A WebSocket to a machine: messages sent and received, as a page's WebSocket has them.
+/// A bidirectional byte stream. Reads and writes can run concurrently.
 #[wasm_bindgen]
-#[derive(Debug, Clone)]
-pub struct Socket {
-    sink: Rc<Mutex<SplitSink<TunnelSocket, Message>>>,
-    messages: Rc<Mutex<SplitStream<TunnelSocket>>>,
+#[derive(Debug)]
+pub struct RawStream {
+    send: Mutex<SendStream>,
+    recv: Mutex<RecvStream>,
+    closed: CancellationToken,
 }
 
 #[wasm_bindgen]
-impl Socket {
-    /// Sends a message of text.
+impl RawStream {
+    /// Writes every byte to the stream.
     ///
     /// # Errors
-    /// Where the socket is closed.
-    pub async fn send_text(&self, text: String) -> Result<(), JsError> {
-        self.sink.lock().await.send(Message::text(text)).await.map_err(failed)
+    /// If writing fails or the stream is closed.
+    pub async fn send(&self, data: Uint8Array) -> Result<(), JsError> {
+        let data = data.to_vec();
+        self.closed
+            .run_until_cancelled(async { self.send.lock().await.write_all(&data).await })
+            .await
+            .ok_or_else(stream_closed)?
+            .map_err(failed)
     }
 
-    /// Sends a message of bytes.
+    /// Reads the next chunk. Chunk boundaries are independent of calls to `send`.
+    /// Returns `undefined` at end of stream or after closing this stream.
     ///
     /// # Errors
-    /// Where the socket is closed.
-    pub async fn send_bytes(&self, bytes: Vec<u8>) -> Result<(), JsError> {
-        self.sink.lock().await.send(Message::binary(bytes)).await.map_err(failed)
-    }
-
-    /// The next message: a string for text, a `Uint8Array` for bytes; null once the socket closed.
-    ///
-    /// # Errors
-    /// Where the socket failed.
-    pub async fn next(&self) -> Result<JsValue, JsError> {
-        let mut messages = self.messages.lock().await;
-        loop {
-            return match messages.next().await {
-                Some(Ok(Message::Text(text))) => Ok(JsValue::from_str(text.as_str())),
-                Some(Ok(Message::Binary(bytes))) => Ok(js_sys::Uint8Array::from(&bytes[..]).into()),
-                Some(Ok(Message::Close(_))) | None => Ok(JsValue::NULL),
-                Some(Ok(_)) => continue,
-                Some(Err(error)) => Err(failed(error)),
-            };
+    /// If the receiving side fails.
+    pub async fn recv(&self) -> Result<Option<Uint8Array>, JsError> {
+        match self
+            .closed
+            .run_until_cancelled(async { self.recv.lock().await.read_chunk(RECV_CHUNK_BYTES).await })
+            .await
+        {
+            Some(chunk) => Ok(chunk.map_err(failed)?.map(|bytes| Uint8Array::from(bytes.as_ref()))),
+            None => Ok(None),
         }
     }
 
-    /// Closes the socket.
-    pub async fn close(&self) {
-        let _ = self.sink.lock().await.close().await;
+    /// Tells the peer that all bytes have been sent. The receiving half stays open.
+    ///
+    /// # Errors
+    /// If the sending side cannot be finished.
+    pub async fn finish(&self) -> Result<(), JsError> {
+        self.closed
+            .run_until_cancelled(self.send.lock())
+            .await
+            .ok_or_else(stream_closed)?
+            .finish()
+            .map_err(failed)
     }
+
+    /// Aborts both halves, interrupting pending reads and writes.
+    pub async fn close(&self) {
+        self.closed.cancel();
+        let _ = self.send.lock().await.reset(0);
+        let _ = self.recv.lock().await.stop(0);
+    }
+}
+
+fn stream_closed() -> JsError {
+    JsError::new("the stream is closed")
 }

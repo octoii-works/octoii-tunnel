@@ -1,16 +1,39 @@
-//! A trial of the tunnel's WebAssembly in a real browser: a machine on the relay `RELAY` names, serving a request, an
-//! echo and a WebSocket's echo, and — over plain HTTP on this machine — the trial's page, which reaches the machine by
-//! its key through the relay and reports how each step went. Run it, open what it prints, and read the report.
+//! Serves a trial of raw streams, HTTP/3 requests, and WebSocket connections through the relay named by `RELAY`.
+//! Set `PACKAGE` to the generated wasm-bindgen package and open the printed URL.
 
 use std::convert::Infallible;
 use std::path::PathBuf;
 
 use axum::routing::{get, post};
 use bytes::Bytes;
+use futures_util::future::BoxFuture;
 use futures_util::{SinkExt as _, StreamExt as _};
 use http::{Method, Request, Response};
 use http_body_util::{BodyExt as _, Full};
-use octoii_tunnel::{Body, OnConnect, RelayConfig, RelayUrl, SecretKey, Tunnel, socket};
+use octoii_tunnel::{Keypair, ProtocolHandler, RelayEndpoint, Router, Session, Tunnel};
+use octoii_tunnel_h3::{ALPN, Body, H3Handler, OnConnect, socket};
+use tokio_util::sync::CancellationToken;
+
+const RAW_ALPN: &str = "octoii-tunnel/trial/v1";
+
+struct RawEcho;
+
+impl ProtocolHandler for RawEcho {
+    fn handle(&self, session: Session) -> BoxFuture<'static, ()> {
+        Box::pin(async move {
+            while let Ok((mut send, mut recv)) = session.accept_bi().await {
+                tokio::spawn(async move {
+                    if let Err(error) = tokio::io::copy(&mut recv, &mut send).await {
+                        eprintln!("raw echo: {error}");
+                        let _ = send.reset(0);
+                    } else if let Err(error) = send.finish() {
+                        eprintln!("raw echo finish: {error}");
+                    }
+                });
+            }
+        })
+    }
+}
 
 async fn answer(mut request: Request<Body>) -> Result<Response<Full<Bytes>>, Infallible> {
     if request.method() == Method::CONNECT {
@@ -32,27 +55,34 @@ async fn answer(mut request: Request<Body>) -> Result<Response<Full<Bytes>>, Inf
             .into_body()
             .collect()
             .await
-            .map(http_body_util::Collected::to_bytes)
-            .unwrap_or_default(),
+            .map_or_default(http_body_util::Collected::to_bytes),
     };
     Ok(Response::new(Full::new(body)))
 }
 
 #[tokio::main]
 async fn main() {
-    let relay: RelayUrl = std::env::var("RELAY").expect("RELAY names a relay").parse().expect("a URL");
-    let machine = Tunnel::builder(SecretKey::generate())
-        .relays(vec![RelayConfig::new(relay.clone(), None)])
+    let relay: RelayEndpoint = std::env::var("RELAY").expect("RELAY names a relay").parse().expect("a URL");
+    let router = Router::builder()
+        .route(ALPN, H3Handler::new(tower::service_fn(answer)))
+        .route(RAW_ALPN.as_bytes(), RawEcho)
+        .build();
+    let machine = Tunnel::builder(Keypair::generate())
+        .relays(vec![relay.clone()])
+        .router(&router)
         .bind()
         .await
         .expect("bound");
     machine.online().await;
     let serving = machine.clone();
-    tokio::spawn(async move { serving.serve(tower::service_fn(answer)).await });
+    tokio::spawn(async move { serving.serve(router).await });
     let package = PathBuf::from(std::env::var("PACKAGE").expect("PACKAGE names the bound package"));
     let page = include_str!("trial/index.html")
-        .replace("{relay}", relay.as_str())
-        .replace("{machine}", &machine.key().to_string());
+        .replace("{relay}", relay.url.as_str())
+        .replace("{machine}", &machine.peer_id().to_string())
+        .replace("{raw_alpn}", RAW_ALPN);
+    let reported = CancellationToken::new();
+    let report = reported.clone();
     let router = axum::Router::new()
         .route("/", get(move || async move { axum::response::Html(page) }))
         .route(
@@ -71,14 +101,16 @@ async fn main() {
         )
         .route(
             "/report",
-            post(|body: String| async move {
+            post(move |body: String| async move {
                 println!("report: {body}");
-                std::process::exit(0);
-                #[allow(unreachable_code)]
-                ""
+                report.cancel();
             }),
         );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:8794").await.expect("bound");
     println!("open http://127.0.0.1:8794/");
-    axum::serve(listener, router).await.expect("served");
+    axum::serve(listener, router)
+        .with_graceful_shutdown(reported.cancelled_owned())
+        .await
+        .expect("served");
+    machine.close().await;
 }

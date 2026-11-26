@@ -1,55 +1,68 @@
-//! How long each step of reaching a machine takes, through a test relay.
+//! Measures the time to connect and exchange framed messages through a local relay.
+
+use std::net::Ipv4Addr;
 use std::time::Instant;
 
-use bytes::Bytes;
-use http::Request;
-use octoii_tunnel::{CaTlsConfig, EndpointAddr, SecretKey, Tunnel};
+use futures_util::future::BoxFuture;
+use net_relay::server::{RelayConfig, Server, ServerConfig};
+use octoii_tunnel::{FramedStream, Keypair, ProtocolHandler, RelayEndpoint, Router, Session, Tunnel};
+
+const ALPN: &[u8] = b"octoii-tunnel/example/echo";
+
+struct Echo;
+
+impl ProtocolHandler for Echo {
+    fn handle(&self, session: Session) -> BoxFuture<'static, ()> {
+        Box::pin(async move {
+            let Ok((send, recv)) = session.accept_bi().await else { return };
+            let mut stream = FramedStream::new(send, recv);
+            while let Ok(Some(frame)) = stream.recv().await {
+                if stream.send(&frame).await.is_err() {
+                    return;
+                }
+            }
+        })
+    }
+}
 
 #[tokio::main]
 async fn main() {
-    let (_map, relay, _server) = net::test_utils::run_relay_server().await.expect("a relay");
-    let at = Instant::now();
-    let bind = |relay: net::RelayUrl| async move {
-        Tunnel::builder(SecretKey::generate())
-            .relays(vec![relay.into()])
-            .trust(CaTlsConfig::insecure_skip_verify())
-            .bind()
-            .await
-            .expect("bound")
+    let mut relay = ServerConfig::default();
+    relay.relay = Some(RelayConfig::new((Ipv4Addr::LOCALHOST, 0)));
+    let relay = Server::spawn(relay).await.expect("start relay");
+    let url = format!("http://{}", relay.http_addr().expect("HTTP listener"));
+    let endpoint: RelayEndpoint = url.parse().expect("relay endpoint");
+    let router = Router::builder().route(ALPN, Echo).build();
+    let builder = || {
+        Tunnel::builder(Keypair::generate())
+            .relays(vec![endpoint.clone()])
+            .without_ice()
+            .without_direct_paths()
     };
-    let machine = bind(relay.clone()).await;
-    println!("bound {:?}", at.elapsed());
+
+    let started = Instant::now();
+    let machine = builder().router(&router).bind().await.expect("bind machine");
     machine.online().await;
-    println!("machine online {:?}", at.elapsed());
-    let fresh = Instant::now();
-    let device = bind(relay.clone()).await;
-    println!("device bound {:?}", fresh.elapsed());
+    println!("machine online {:?}", started.elapsed());
     let serving = machine.clone();
-    tokio::spawn(async move {
-        serving
-            .serve(tower::service_fn(|_r: Request<octoii_tunnel::Body>| async {
-                Ok::<_, std::convert::Infallible>(http::Response::new(http_body_util::Full::new(Bytes::from_static(b"x"))))
-            }))
-            .await;
-    });
-    let start = Instant::now();
-    let peer = device
-        .connect(EndpointAddr::new(machine.key()).with_relay_url(relay))
-        .await
-        .expect("reached");
-    println!("connected {:?}, from the device's bind {:?}", start.elapsed(), fresh.elapsed());
-    let asked = Instant::now();
-    peer.request(Request::get("/").body(Bytes::new()).expect("r"))
-        .await
-        .expect("answered");
-    println!("first request {:?}", asked.elapsed());
-    let again = Instant::now();
-    peer.request(Request::get("/").body(Bytes::new()).expect("r"))
-        .await
-        .expect("answered");
-    println!("next request {:?}", again.elapsed());
-    let closing = Instant::now();
+    let server = tokio::spawn(async move { serving.serve(router).await });
+
+    let started = Instant::now();
+    let device = builder().bind().await.expect("bind device");
+    let session = device.connect(machine.addr(), ALPN).await.expect("connect");
+    println!("device bound and connected {:?}", started.elapsed());
+
+    let (send, recv) = session.open_bi().await.expect("open stream");
+    let mut stream = FramedStream::new(send, recv);
+    for message in [b"first", b"again"] {
+        let started = Instant::now();
+        stream.send(message).await.expect("send");
+        assert_eq!(stream.recv().await.expect("receive").expect("echo"), &message[..]);
+        println!("framed round trip {:?}", started.elapsed());
+    }
+
     device.close().await;
     machine.close().await;
-    println!("closed {:?}", closing.elapsed());
+    server.await.expect("router");
+    relay.shutdown().await.expect("relay shutdown");
 }

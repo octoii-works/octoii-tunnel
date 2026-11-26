@@ -3,12 +3,16 @@
 //! then every datagram frame it sends is forwarded to the key it names, the key in front rewritten to the sender's and
 //! the rest carried as it came, a ping answered with its pong, and a key not here told gone.
 
+use std::collections::HashSet;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bytes::{BufMut, Bytes, BytesMut};
-use net_base::{PublicKey, Signature};
+pub use net_base::PublicKey as PeerId;
+use net_base::{SecretKey, Signature};
 use serde::{Deserialize, Serialize};
 
-/// The subprotocols of the relay's WebSocket, newest first; a home answers with the first a client offers that it
-/// speaks.
+/// The subprotocols of the relay's WebSocket, in order of server preference.
 pub const PROTOCOLS: [&str; 2] = ["iroh-relay-v2", "iroh-relay-v1"];
 /// The path of the relay's WebSocket, and of the probe a client measures its latency by.
 pub const RELAY_PATH: &str = "/relay";
@@ -32,13 +36,132 @@ mod types {
     pub const ENDPOINT_GONE: u8 = 8;
     pub const PING: u8 = 9;
     pub const PONG: u8 = 10;
+    #[cfg(any(feature = "native", target_arch = "wasm32"))]
+    pub const STATUS: u8 = 13;
 }
 
 /// The domain the key a client signs is derived in, from the challenge.
 const CHALLENGE_DOMAIN: &str = "iroh-relay handshake v1 challenge signature";
 
-/// The most a frame's body may hold.
+/// The largest relay frame, including its type.
 pub const FRAME_BYTES_MAX: usize = 64 * 1024;
+
+const TOKEN_DOMAIN: &[u8] = b"octoii-relay admission v1\0";
+
+/// Encoded length of a relay admission token.
+const TOKEN_LEN: usize = 96;
+
+/// Restricts which authenticated peers may use a relay home.
+#[derive(Debug, Default, Clone)]
+pub enum AdmissionPolicy {
+    /// Admit any peer that proves ownership of its key.
+    #[default]
+    Open,
+    /// Admit only the keys in the set.
+    AllowPeers(HashSet<PeerId>),
+    /// Require a signed grant for this peer and home.
+    SignedToken { verifying_key: PeerId },
+}
+
+/// Invalid relay admission settings.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum AdmissionConfigError {
+    #[error("set only one of ADMISSION_KEY and ALLOWED_PEERS")]
+    ConflictingModes,
+    #[error("ADMISSION_KEY must be an Ed25519 public key")]
+    InvalidAdmissionKey,
+    #[error("ALLOWED_PEERS contains an invalid Ed25519 public key")]
+    InvalidAllowedPeer,
+}
+
+impl AdmissionPolicy {
+    /// Parse the relay's `ADMISSION_KEY` and `ALLOWED_PEERS` settings.
+    /// Allowlisted public keys may be separated by commas or whitespace.
+    ///
+    /// # Errors
+    /// Returns an error when both settings are present or a key is invalid.
+    pub fn from_settings(admission_key: Option<&str>, allowed_peers: Option<&str>) -> Result<Self, AdmissionConfigError> {
+        match (admission_key, allowed_peers) {
+            (Some(_), Some(_)) => Err(AdmissionConfigError::ConflictingModes),
+            (Some(key), None) => Ok(Self::SignedToken {
+                verifying_key: key.trim().parse().map_err(|_| AdmissionConfigError::InvalidAdmissionKey)?,
+            }),
+            (None, Some(peers)) => {
+                let peers = peers
+                    .split(|ch: char| ch == ',' || ch.is_whitespace())
+                    .filter(|peer| !peer.is_empty())
+                    .map(|peer| peer.parse().map_err(|_| AdmissionConfigError::InvalidAllowedPeer))
+                    .collect::<Result<_, _>>()?;
+                Ok(Self::AllowPeers(peers))
+            }
+            (None, None) => Ok(Self::Open),
+        }
+    }
+
+    fn allows(&self, peer: &PeerId, home: &str, token: Option<&str>, now: u64) -> bool {
+        match self {
+            Self::Open => true,
+            Self::AllowPeers(peers) => peers.contains(peer),
+            Self::SignedToken { verifying_key } => {
+                let Some(token) = token.filter(|token| token.len() == TOKEN_LEN) else {
+                    return false;
+                };
+                let mut grant = [0; 72];
+                if URL_SAFE_NO_PAD.decode_slice(token, &mut grant) != Ok(grant.len()) {
+                    return false;
+                }
+                let (expires_at, signature) = grant.split_at(8);
+                let expires_at = expires_at.try_into().expect("eight expiration bytes");
+                let signature = signature.try_into().expect("64 signature bytes");
+                u64::from_be_bytes(expires_at) > now
+                    && verifying_key
+                        .verify(&grant_message(peer, home, expires_at), &Signature::from_bytes(signature))
+                        .is_ok()
+            }
+        }
+    }
+}
+
+/// Sign a relay admission token for a peer. Use the relay's lowercase URL hostname (without its port) as
+/// `home` and a Unix timestamp in seconds as `expires_at`.
+///
+/// The grant encodes the big-endian expiration and 64-byte Ed25519 signature as unpadded base64url.
+/// The signed message concatenates `octoii-relay admission v1\0`, the 32-byte peer key, the 8-byte expiration,
+/// and the hostname bytes. The relay checks expiration during the handshake.
+#[must_use]
+pub fn issue_token(signing_key: &SecretKey, peer: &PeerId, home: &str, expires_at: u64) -> String {
+    let expires_at = expires_at.to_be_bytes();
+    let signature = signing_key.sign(&grant_message(peer, home, expires_at));
+    let mut token = [0; 72];
+    token[..8].copy_from_slice(&expires_at);
+    token[8..].copy_from_slice(&signature.to_bytes());
+    URL_SAFE_NO_PAD.encode(token)
+}
+
+fn grant_message(peer: &PeerId, home: &str, expires_at: [u8; 8]) -> Vec<u8> {
+    [TOKEN_DOMAIN, peer.as_bytes(), &expires_at, home.as_bytes()].concat()
+}
+
+/// Parse the authorization header or browser WebSocket query parameter used by the relay client.
+#[cfg(any(feature = "native", target_arch = "wasm32"))]
+pub(crate) fn admission_token<'a>(authorization: impl IntoIterator<Item = &'a str>, query: &str) -> Option<String> {
+    authorization
+        .into_iter()
+        .find_map(bearer_token)
+        .map(str::to_owned)
+        .or_else(|| {
+            url::form_urlencoded::parse(query.as_bytes())
+                .find(|(name, _)| name == "token")
+                .map(|(_, token)| token.into_owned())
+        })
+        .filter(|token| token.len() == TOKEN_LEN)
+}
+
+#[cfg(any(feature = "native", target_arch = "wasm32"))]
+pub(crate) fn bearer_token(value: &str) -> Option<&str> {
+    let (scheme, token) = value.split_once(' ')?;
+    scheme.eq_ignore_ascii_case("Bearer").then_some(token)
+}
 
 /// Why a frame was refused.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -51,6 +174,8 @@ pub enum Refused {
     NotProved,
     #[error("a frame that cannot be read")]
     Malformed,
+    #[error("the peer is not admitted")]
+    AdmissionDenied,
 }
 
 /// A challenge, sent to a client as it comes.
@@ -87,22 +212,45 @@ impl Challenge {
     ///
     /// # Errors
     /// `Unexpected` for a frame no answer; `Malformed`; `NotProved` where its signature is not of this challenge.
-    pub fn verify(&self, frame: &[u8]) -> Result<PublicKey, Refused> {
+    pub fn verify(&self, frame: &[u8]) -> Result<PeerId, Refused> {
         #[derive(Deserialize)]
         struct ClientAuth {
-            public_key: PublicKey,
+            public_key: PeerId,
             #[serde(with = "serde_bytes")]
             signature: [u8; 64],
         }
-        let (&kind, body) = frame.split_first().ok_or(Refused::Malformed)?;
-        if kind != types::CLIENT_AUTH {
+        let (kind, body) = read_frame(frame)?;
+        if kind != u64::from(types::CLIENT_AUTH) {
             return Err(Refused::Unexpected);
         }
-        let auth: ClientAuth = postcard::from_bytes(body).map_err(|_| Refused::Malformed)?;
+        let (auth, remaining): (ClientAuth, _) = postcard::take_from_bytes(body).map_err(|_| Refused::Malformed)?;
+        if !remaining.is_empty() {
+            return Err(Refused::Malformed);
+        }
         auth.public_key
             .verify(&self.signed(), &Signature::from_bytes(&auth.signature))
             .map_err(|_| Refused::NotProved)?;
         Ok(auth.public_key)
+    }
+
+    /// Verify the challenge answer and the peer's admission to `home`. `now` is Unix time in seconds.
+    ///
+    /// # Errors
+    /// Returns a frame or signature error from `verify`, or `AdmissionDenied` if the policy refuses the peer.
+    pub fn authenticate(
+        &self,
+        frame: &[u8],
+        policy: &AdmissionPolicy,
+        home: &str,
+        token: Option<&str>,
+        now: u64,
+    ) -> Result<PeerId, Refused> {
+        let peer = self.verify(frame)?;
+        if policy.allows(&peer, home, token, now) {
+            Ok(peer)
+        } else {
+            Err(Refused::AdmissionDenied)
+        }
     }
 }
 
@@ -132,18 +280,37 @@ pub fn denied(reason: &str) -> Bytes {
 
 /// The frame that tells a client the key `gone` is not here.
 #[must_use]
-pub fn gone(gone: &PublicKey) -> Bytes {
+pub fn gone(gone: &PeerId) -> Bytes {
     let mut out = BytesMut::with_capacity(33);
     out.put_u8(types::ENDPOINT_GONE);
     out.put_slice(gone.as_bytes());
     out.freeze()
 }
 
+/// The v2 status sent before closing a connection displaced by the same peer.
+#[cfg(any(feature = "native", target_arch = "wasm32"))]
+pub(crate) fn displaced(protocol: &str) -> Option<Bytes> {
+    (protocol == PROTOCOLS[0]).then(|| Bytes::from_static(&[types::STATUS, 1]))
+}
+
+fn read_frame(frame: &[u8]) -> Result<(u64, &[u8]), Refused> {
+    if frame.len() > FRAME_BYTES_MAX {
+        return Err(Refused::TooLarge);
+    }
+    let first = *frame.first().ok_or(Refused::Malformed)?;
+    let tag_len = 1 << (first >> 6);
+    let (tag, body) = frame.split_at_checked(tag_len).ok_or(Refused::Malformed)?;
+    let kind = tag[1..]
+        .iter()
+        .fold(u64::from(first & 0x3f), |value, byte| (value << 8) | u64::from(*byte));
+    Ok((kind, body))
+}
+
 /// What a home does with a frame a proved client sent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Route {
     /// Sends `frame` to the client of the key `to`.
-    Forward { to: PublicKey, frame: Bytes },
+    Forward { to: PeerId, frame: Bytes },
     /// Answers the sender with `frame`.
     Answer(Bytes),
 }
@@ -153,15 +320,17 @@ pub enum Route {
 /// # Errors
 /// `TooLarge`; `Malformed` for a datagram with no key, or a ping of no 8 bytes; `Unexpected` for a frame a client
 /// does not send once proved.
-pub fn route(from: &PublicKey, frame: &[u8]) -> Result<Route, Refused> {
-    let (&kind, body) = frame.split_first().ok_or(Refused::Malformed)?;
-    if body.len() > FRAME_BYTES_MAX {
-        return Err(Refused::TooLarge);
-    }
+pub fn route(from: &PeerId, frame: &[u8]) -> Result<Route, Refused> {
+    let (kind, body) = read_frame(frame)?;
+    let kind = u8::try_from(kind).map_err(|_| Refused::Unexpected)?;
     match kind {
         types::CLIENT_TO_RELAY_DATAGRAM | types::CLIENT_TO_RELAY_DATAGRAM_BATCH => {
             let (key, rest) = body.split_first_chunk::<32>().ok_or(Refused::Malformed)?;
-            let to = PublicKey::from_bytes(key).map_err(|_| Refused::Malformed)?;
+            let to = PeerId::from_bytes(key).map_err(|_| Refused::Malformed)?;
+            let metadata_len = if kind == types::CLIENT_TO_RELAY_DATAGRAM { 1 } else { 3 };
+            if rest.len() < metadata_len {
+                return Err(Refused::Malformed);
+            }
             let mut out = BytesMut::with_capacity(frame.len());
             out.put_u8(if kind == types::CLIENT_TO_RELAY_DATAGRAM {
                 types::RELAY_TO_CLIENT_DATAGRAM

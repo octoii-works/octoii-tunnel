@@ -1,7 +1,9 @@
-//! Octoii's relay: a machine's home, which carries datagrams between the machine and the devices that reach it, each
-//! known by the key it proved it holds, blind to what they carry — the relay protocol of the tunnel's endpoints, as a
-//! home on Cloudflare keeps it, a Durable Object per machine.
+//! Blind WebSocket datagram relay with peer authentication and optional admission.
 
+#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+pub mod native;
 pub mod protocol;
 #[cfg(target_arch = "wasm32")]
 pub mod worker;
+
+pub use protocol::{AdmissionPolicy, PeerId};

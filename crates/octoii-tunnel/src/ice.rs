@@ -1,42 +1,35 @@
-//! A path between two places that cannot reach each other's addresses: ICE, as WebRTC punches through NATs, a data
-//! channel between them — unordered, never retransmitted — carrying the session's QUIC packets as a transport of the
-//! endpoint's own, so the session's multipath takes it beside the relay and picks the faster. The ICE of a session is
-//! negotiated over the session itself, the relay already carrying it: the side that dialled opens a WebSocket the
-//! other side's tunnel answers before its service sees anything, and over it each side sends its description, then
-//! each candidate it finds after — trickled, as RFC 8838 has it, so a path is tried as soon as an address is known.
-//! Once the channel opens, the dialler's address lookup yields the peer's ICE address, and the session opens its path
-//! there. One task holds every peer's WebRTC state, as its one owner: on a machine, the UDP sockets and a WebRTC
-//! state of its own per peer; in a page, the browser's peer connections.
+//! A WebRTC data channel carries QUIC packets alongside the relay path.
+//! Each platform runs an ICE actor. Signaling uses a separate authenticated QUIC session.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
+use crate::PeerId;
 use bytes::Bytes;
 use n0_future::boxed::BoxStream;
 use net::address_lookup::{AddressLookup, EndpointData, EndpointInfo, Error as LookupError, Item};
 use net::endpoint::transports::{CustomEndpoint, CustomSender, CustomTransport, RecvInfo, Transmit};
-use net::{EndpointId, PublicKey, TransportAddr};
+use net::{EndpointId, TransportAddr};
 use net_base::CustomAddr;
 use tokio::sync::{mpsc, oneshot, watch};
-use tokio_tungstenite::tungstenite::Message;
-
-use crate::peer::Peer;
-use crate::socket::Socket;
 
 #[cfg(target_family = "wasm")]
 mod browser;
 #[cfg(not(target_family = "wasm"))]
 mod native;
+mod signaling;
 #[cfg(not(target_family = "wasm"))]
 mod stun;
 
-/// The id of ICE among the endpoint's transports.
-pub const TRANSPORT: u64 = 0x0069_6365;
+pub(crate) use signaling::{Negotiation, SIGNAL_CLOSED, Side};
 
-/// The path of the WebSocket a session's ICE is negotiated over.
-pub const SIGNALING_PATH: &str = "/.octoii/ice";
+/// The id of ICE among the endpoint's transports.
+const TRANSPORT: u64 = 0x0069_6365;
+
+/// The reserved ALPN for authenticated ICE signaling.
+pub const ICE_ALPN: &[u8] = b"octoii-tunnel/ice/v1";
 
 /// The label of the channel the packets go over.
 const CHANNEL: &str = "quic";
@@ -46,70 +39,72 @@ const RECEIVED_AHEAD: usize = 1024;
 
 /// The ICE address of the peer of the key `key`.
 #[must_use]
-pub fn addr_of(key: &PublicKey) -> CustomAddr {
+fn addr_of(key: &PeerId) -> CustomAddr {
     CustomAddr::from_parts(TRANSPORT, key.as_bytes())
 }
 
 /// The key an ICE address names.
-fn key_of(addr: &CustomAddr) -> Option<PublicKey> {
+fn key_of(addr: &CustomAddr) -> Option<PeerId> {
     if addr.id() != TRANSPORT {
         return None;
     }
-    PublicKey::from_bytes(addr.data().try_into().ok()?).ok()
+    PeerId::from_bytes(addr.data().try_into().ok()?).ok()
 }
 
 /// What the task that holds the ICE state is asked.
 enum Order {
     Offer {
-        peer: PublicKey,
+        peer: PeerId,
         reply: oneshot::Sender<Result<Described, String>>,
     },
-    /// A page only dials, so it answers no offer.
-    #[cfg(not(target_family = "wasm"))]
     Answer {
-        peer: PublicKey,
+        peer: PeerId,
         offer: String,
         reply: oneshot::Sender<Result<Described, String>>,
     },
     Accept {
-        peer: PublicKey,
+        peer: PeerId,
         answer: String,
     },
     Candidate {
-        peer: PublicKey,
+        peer: PeerId,
         candidate: String,
     },
+    Close {
+        peer: PeerId,
+    },
     Send {
-        peer: PublicKey,
+        peer: PeerId,
         packet: Bytes,
     },
 }
 
 /// This side's part of a negotiation with a peer: its description, and each candidate it finds after, as found.
-pub(crate) struct Described {
+struct Described {
     sdp: String,
     candidates: mpsc::UnboundedReceiver<String>,
 }
 
 /// A place's ICE: a handle to the task that holds it.
 #[derive(Debug, Clone)]
-pub struct Ice {
-    own: CustomAddr,
+pub(crate) struct Ice {
+    own: PeerId,
+    negotiations: Arc<Mutex<HashMap<PeerId, signaling::Active>>>,
     orders: mpsc::UnboundedSender<Order>,
     received: Arc<Mutex<Option<Received>>>,
-    open: watch::Receiver<HashSet<PublicKey>>,
+    open: watch::Receiver<HashSet<PeerId>>,
     outside: watch::Receiver<Vec<SocketAddr>>,
 }
 
 /// The packets that came over ICE, each with the key of the peer it came from, till the endpoint binds and takes them.
-type Received = mpsc::Receiver<(PublicKey, Bytes)>;
+type Received = mpsc::Receiver<(PeerId, Bytes)>;
 
 /// What the task that holds a place's ICE state is handed: the orders it takes, where it delivers the packets that
 /// come, where it tells which peers' channels are open, and where it tells the addresses it is seen at from outside.
 struct Agency {
     orders: mpsc::UnboundedReceiver<Order>,
-    delivered: mpsc::Sender<(PublicKey, Bytes)>,
-    opened: watch::Sender<HashSet<PublicKey>>,
+    delivered: mpsc::Sender<(PeerId, Bytes)>,
+    opened: watch::Sender<HashSet<PeerId>>,
     told: watch::Sender<Vec<SocketAddr>>,
 }
 
@@ -117,7 +112,7 @@ impl Ice {
     /// The ICE of the place of the key `own`, asking the STUN servers `stun` — by their names — where it is seen from
     /// outside: on a machine, a UDP socket bound on each local address it can bind; in a page, the browser's.
     #[must_use]
-    pub fn start(own: PublicKey, stun: &[String]) -> Self {
+    pub(crate) fn start(own: PeerId, stun: &[String]) -> Self {
         let (ice, agency) = Self::new(own);
         #[cfg(not(target_family = "wasm"))]
         native::start(agency, stun);
@@ -127,13 +122,14 @@ impl Ice {
     }
 
     /// The ICE of the place of the key `own`, and what the task that holds its state is handed.
-    fn new(own: PublicKey) -> (Self, Agency) {
+    fn new(own: PeerId) -> (Self, Agency) {
         let (orders, taken) = mpsc::unbounded_channel();
         let (delivered, received) = mpsc::channel(RECEIVED_AHEAD);
         let (opened, open) = watch::channel(HashSet::new());
         let (told, outside) = watch::channel(Vec::new());
         let ice = Self {
-            own: addr_of(&own),
+            own,
+            negotiations: Arc::default(),
             orders,
             received: Arc::new(Mutex::new(Some(received))),
             open,
@@ -151,89 +147,13 @@ impl Ice {
     /// Where this place is seen from outside, as STUN servers said: the addresses a peer behind another NAT reaches it
     /// at, where its own NAT lets it.
     #[must_use]
-    pub fn seen_from_outside(&self) -> Vec<SocketAddr> {
+    pub(crate) fn seen_from_outside(&self) -> Vec<SocketAddr> {
         self.outside.borrow().clone()
     }
 
-    /// An offer of ICE to the peer `peer`, to be sent to it.
-    async fn offer(&self, peer: PublicKey) -> Result<Described, String> {
-        let (reply, offered) = oneshot::channel();
-        self.orders.send(Order::Offer { peer, reply }).map_err(|_| "ICE is stopped")?;
-        offered.await.map_err(|_| "ICE is stopped")?
-    }
-
-    /// The answer to the peer `peer`'s offer `offer`.
-    #[cfg(not(target_family = "wasm"))]
-    async fn answer(&self, peer: PublicKey, offer: String) -> Result<Described, String> {
-        let (reply, answered) = oneshot::channel();
-        self.orders
-            .send(Order::Answer { peer, offer, reply })
-            .map_err(|_| "ICE is stopped")?;
-        answered.await.map_err(|_| "ICE is stopped")?
-    }
-
-    /// Takes the peer `peer`'s answer to the offer made it.
-    fn accept(&self, peer: PublicKey, answer: String) {
-        let _ = self.orders.send(Order::Accept { peer, answer });
-    }
-
-    /// Takes a candidate the peer `peer` found after its description.
-    fn add_candidate(&self, peer: PublicKey, candidate: String) {
-        let _ = self.orders.send(Order::Candidate { peer, candidate });
-    }
-
-    /// Negotiates ICE with the peer `peer` dialled, as the side that offers, over a WebSocket of its session — kept
-    /// open for the candidates either side finds later.
-    pub(crate) async fn offer_to(&self, peer: Peer) -> Option<()> {
-        let key = peer.key();
-        let stream = peer.websocket(SIGNALING_PATH, http::Request::new(())).await.ok()?;
-        drop(peer);
-        let mut socket = crate::socket::client(stream).await;
-        let described = self.offer(key).await.ok()?;
-        futures_util::SinkExt::send(&mut socket, Message::text(described.sdp)).await.ok()?;
-        self.accept(key, next_text(&mut socket).await?);
-        self.trickled(key, socket, described.candidates).await;
-        Some(())
-    }
-
-    /// Negotiates ICE with the peer `peer` that dialled, as the side that answers, over `socket`.
-    #[cfg(not(target_family = "wasm"))]
-    async fn answer_over(&self, peer: PublicKey, mut socket: Socket) -> Option<()> {
-        let offer = next_text(&mut socket).await?;
-        let described = self.answer(peer, offer).await.ok()?;
-        futures_util::SinkExt::send(&mut socket, Message::text(described.sdp)).await.ok()?;
-        self.trickled(peer, socket, described.candidates).await;
-        Some(())
-    }
-
-    /// Carries candidates both ways over `socket` once the descriptions are given: each this side finds sent, each the
-    /// peer `peer` sends added — till either side lets go.
-    async fn trickled(&self, peer: PublicKey, mut socket: Socket, mut candidates: mpsc::UnboundedReceiver<String>) {
-        loop {
-            tokio::select! {
-                found = candidates.recv() => {
-                    let Some(found) = found else { return };
-                    if futures_util::SinkExt::send(&mut socket, Message::text(found)).await.is_err() {
-                        return;
-                    }
-                }
-                came = next_text(&mut socket) => {
-                    let Some(came) = came else { return };
-                    self.add_candidate(peer, came);
-                }
-            }
-        }
-    }
-}
-
-/// The next text message that comes over `socket`; none once it closes.
-async fn next_text(socket: &mut Socket) -> Option<String> {
-    loop {
-        match futures_util::StreamExt::next(socket).await? {
-            Ok(Message::Text(text)) => return Some(text.as_str().to_owned()),
-            Ok(Message::Close(_)) | Err(_) => return None,
-            Ok(_) => {}
-        }
+    #[cfg(test)]
+    pub(crate) fn open_peers(&self) -> watch::Receiver<HashSet<PeerId>> {
+        self.open.clone()
     }
 }
 
@@ -245,9 +165,10 @@ impl CustomTransport for Ice {
             .map_err(|_| std::io::Error::other("ICE's lock was poisoned"))?
             .take()
             .ok_or_else(|| std::io::Error::other("ICE is bound already"))?;
+        let own = addr_of(&self.own);
         Ok(Box::new(Bound {
-            own: self.own.clone(),
-            local: n0_watcher::Watchable::new(vec![self.own.clone()]),
+            own: own.clone(),
+            local: n0_watcher::Watchable::new(vec![own]),
             orders: self.orders.clone(),
             received,
         }))
@@ -260,7 +181,7 @@ struct Bound {
     own: CustomAddr,
     local: n0_watcher::Watchable<Vec<CustomAddr>>,
     orders: mpsc::UnboundedSender<Order>,
-    received: mpsc::Receiver<(PublicKey, Bytes)>,
+    received: mpsc::Receiver<(PeerId, Bytes)>,
 }
 
 impl std::fmt::Debug for Order {
@@ -349,7 +270,7 @@ impl CustomSender for Sender {
 
 /// The address lookup that tells a dialler a peer's ICE address once their channel is open.
 #[derive(Debug, Clone)]
-pub(crate) struct Lookup(pub(crate) watch::Receiver<HashSet<PublicKey>>);
+pub(crate) struct Lookup(pub(crate) watch::Receiver<HashSet<PeerId>>);
 
 impl Ice {
     pub(crate) fn lookup(&self) -> Lookup {
@@ -361,8 +282,9 @@ impl AddressLookup for Lookup {
     fn resolve(&self, endpoint_id: EndpointId) -> Option<BoxStream<Result<Item, LookupError>>> {
         let mut open = self.0.clone();
         let found = async move {
-            open.wait_for(|open| open.contains(&endpoint_id)).await.ok()?;
-            let data = EndpointData::new(vec![TransportAddr::Custom(addr_of(&endpoint_id))]);
+            let peer = PeerId::from_iroh(endpoint_id);
+            open.wait_for(|open| open.contains(&peer)).await.ok()?;
+            let data = EndpointData::new(vec![TransportAddr::Custom(addr_of(&peer))]);
             Some(Ok(Item::new(EndpointInfo::from_parts(endpoint_id, data), "ice", None)))
         };
         Some(Box::pin(futures_util::StreamExt::filter_map(
@@ -370,63 +292,4 @@ impl AddressLookup for Lookup {
             std::future::ready,
         )))
     }
-}
-
-#[cfg(not(target_family = "wasm"))]
-/// A machine's service with the ICE offers its peers send answered before it: an offer at `OFFER_PATH` answered by
-/// the place's ICE, every other request the service's.
-#[derive(Debug, Clone)]
-pub(crate) struct Answering<S> {
-    pub(crate) ice: Ice,
-    pub(crate) service: S,
-}
-
-#[cfg(not(target_family = "wasm"))]
-impl<S, B> tower_service::Service<http::Request<crate::Body>> for Answering<S>
-where
-    S: tower_service::Service<http::Request<crate::Body>, Response = http::Response<B>, Error = std::convert::Infallible>,
-    S::Future: Send + 'static,
-    B: Send + 'static,
-{
-    type Response = http::Response<http_body_util::Either<B, http_body_util::Full<Bytes>>>;
-    type Error = std::convert::Infallible;
-    type Future = n0_future::boxed::BoxFuture<Result<Self::Response, Self::Error>>;
-
-    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        self.service.poll_ready(cx)
-    }
-
-    fn call(&mut self, request: http::Request<crate::Body>) -> Self::Future {
-        if request.uri().path() != SIGNALING_PATH || request.method() != http::Method::CONNECT {
-            let answered = self.service.call(request);
-            return Box::pin(async move { Ok(answered.await?.map(http_body_util::Either::Left)) });
-        }
-        let (remote, connect) = (
-            request.extensions().get::<crate::Remote>(),
-            request.extensions().get::<crate::OnConnect>(),
-        );
-        let (Some(crate::Remote(peer)), Some(connect)) = (remote.copied(), connect.cloned()) else {
-            return Box::pin(std::future::ready(Ok(refused(
-                http::StatusCode::BAD_REQUEST,
-                "no peer's WebSocket",
-            ))));
-        };
-        let ice = self.ice.clone();
-        n0_future::task::spawn(async move {
-            let Some(stream) = connect.stream().await else { return };
-            ice.answer_over(peer, crate::socket::server(stream).await).await;
-        });
-        Box::pin(std::future::ready(Ok(http::Response::new(http_body_util::Either::Right(
-            http_body_util::Full::new(Bytes::new()),
-        )))))
-    }
-}
-
-#[cfg(not(target_family = "wasm"))]
-fn refused<B>(status: http::StatusCode, why: &str) -> http::Response<http_body_util::Either<B, http_body_util::Full<Bytes>>> {
-    let mut response = http::Response::new(http_body_util::Either::Right(http_body_util::Full::new(Bytes::from(
-        why.to_owned(),
-    ))));
-    *response.status_mut() = status;
-    response
 }

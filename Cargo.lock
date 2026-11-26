@@ -2657,20 +2657,26 @@ name = "octoii-relay"
 version = "0.0.1"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "blake3",
  "bytes",
  "futures-util",
  "getrandom 0.4.3",
- "http",
  "http-body-util",
  "iroh-base",
  "octoii-tunnel",
+ "octoii-tunnel-h3",
+ "octoii-tunnel-tcp",
  "postcard",
  "serde",
  "serde_bytes",
+ "subtle",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-tungstenite 0.29.0",
+ "tokio-util",
  "tower",
+ "url",
  "wasm-bindgen",
  "worker",
 ]
@@ -2682,27 +2688,58 @@ dependencies = [
  "bytes",
  "futures-util",
  "getrandom 0.4.3",
- "h3",
- "http",
- "http-body",
- "http-body-util",
  "iroh",
  "iroh-base",
- "iroh-h3",
+ "iroh-relay",
  "js-sys",
  "n0-future",
  "n0-watcher",
  "noq-udp",
+ "postcard",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
  "str0m",
  "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "url",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+ "zeroize",
+]
+
+[[package]]
+name = "octoii-tunnel-h3"
+version = "0.0.1"
+dependencies = [
+ "bytes",
+ "futures-util",
+ "h3",
+ "http",
+ "http-body",
+ "http-body-util",
+ "iroh-h3",
+ "n0-future",
+ "octoii-tunnel",
  "thiserror 2.0.21",
  "tokio",
  "tokio-tungstenite 0.30.0",
  "tower",
  "tower-service",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-sys",
+]
+
+[[package]]
+name = "octoii-tunnel-tcp"
+version = "0.0.1"
+dependencies = [
+ "futures-util",
+ "octoii-tunnel",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -2716,7 +2753,9 @@ dependencies = [
  "http-body-util",
  "js-sys",
  "octoii-tunnel",
+ "octoii-tunnel-h3",
  "tokio",
+ "tokio-util",
  "tower",
  "tracing",
  "wasm-bindgen",

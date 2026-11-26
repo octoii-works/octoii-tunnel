@@ -1,6 +1,6 @@
 [package]
 name = "octoii-tunnel"
-description = "Octoii's tunnel: machines and devices reached by their keys, through a relay or directly, HTTP/3 between them"
+description = "Key-addressed peer-to-peer QUIC sessions over direct, relay, and ICE paths"
 version = "0.0.1"
 edition.workspace = true
 rust-version.workspace = true
@@ -10,29 +10,32 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+h3-transport = []
+
 [dependencies]
 bytes = "1.12.1"
-h3 = "0.0.8"
-http = "1.5.0"
-http-body = "1.1.0"
-http-body-util = "0.1.5"
-futures-util = { version = "0.3.34", features = ["sink"] }
+futures-util = "0.3.34"
 net = { package = "iroh", version = "1.5.0", default-features = false, features = ["tls-ring", "unstable-custom-transports"] }
 net-base = { package = "iroh-base", version = "1.5.0", default-features = false, features = ["key"] }
+net-relay = { package = "iroh-relay", version = "1.5.0", default-features = false }
 n0-watcher = "1.0.1"
-noq-udp = { version = "1.4.0", default-features = false }
-net-h3 = { package = "iroh-h3", version = "0.4.0" }
+noq-udp = { version = "1.5.0", default-features = false }
 n0-future = "0.3.2"
+rustls-pki-types = "1.16.0"
+serde = { version = "1.0.229", features = ["derive"] }
 thiserror = "2.0.21"
-tokio-tungstenite = { version = "0.30.0", default-features = false }
 tokio = { version = "1.54.1", features = ["sync", "io-util", "macros"] }
-tower-service = "0.3.3"
+tokio-util = { version = "0.7.20", features = ["rt"] }
+url = { version = "2.5.8", features = ["serde"] }
+zeroize = { version = "1.9.1", features = ["derive"] }
 
 # What a machine's network gives that a browser's does not: mappings of its router's ports, and the fast datapath.
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 net = { package = "iroh", version = "1.5.0", default-features = false, features = ["tls-ring", "portmapper", "fast-apple-datapath", "unstable-custom-transports"] }
 getrandom = "0.4.3"
 str0m = { version = "0.25.0", default-features = false, features = ["rust-crypto"] }
+tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["sync", "io-util", "net", "time", "rt"] }
 
 # A page's ICE is the browser's.
@@ -44,6 +47,7 @@ web-sys = { version = "0.3.107", features = [
     "MessageEvent",
     "RtcConfiguration",
     "RtcDataChannel",
+    "RtcDataChannelEvent",
     "RtcDataChannelInit",
     "RtcDataChannelState",
     "RtcDataChannelType",
@@ -57,8 +61,7 @@ web-sys = { version = "0.3.107", features = [
 ] }
 
 [dev-dependencies]
-futures-util = "0.3.34"
 net = { package = "iroh", version = "1.5.0", features = ["test-utils"] }
-tempfile = "3.27.0"
-tower = { version = "0.5.3", features = ["util"] }
+postcard = { version = "1.1.3", features = ["alloc"] }
+serde_json = "1.0"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "time"] }

@@ -8,13 +8,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use net::PublicKey;
 use str0m::change::{SdpAnswer, SdpOffer, SdpPendingOffer};
 use str0m::channel::{ChannelConfig, ChannelId, Reliability};
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch};
+
+use crate::PeerId;
 
 use super::{Agency, CHANNEL, Described, Order, RECEIVED_AHEAD, stun};
 
@@ -101,7 +102,12 @@ struct Arrival {
 async fn read(socket: Arc<UdpSocket>, arrived: mpsc::Sender<Arrival>) {
     let Ok(destination) = socket.local_addr() else { return };
     let mut buffer = vec![0; 2048];
-    while let Ok((count, source)) = socket.recv_from(&mut buffer).await {
+    loop {
+        let received = tokio::select! {
+            () = arrived.closed() => return,
+            received = socket.recv_from(&mut buffer) => received,
+        };
+        let Ok((count, source)) = received else { return };
         let arrival = Arrival {
             datagram: buffer[..count].to_vec(),
             source,
@@ -126,14 +132,14 @@ struct Agent {
     reflexive: stun::Reflexive,
     told: watch::Sender<Vec<SocketAddr>>,
     sockets: Vec<Arc<UdpSocket>>,
-    peers: HashMap<PublicKey, Peering>,
-    delivered: mpsc::Sender<(PublicKey, Bytes)>,
-    opened: watch::Sender<HashSet<PublicKey>>,
+    peers: HashMap<PeerId, Peering>,
+    delivered: mpsc::Sender<(PeerId, Bytes)>,
+    opened: watch::Sender<HashSet<PeerId>>,
 }
 
 impl Agent {
     async fn run(mut self, mut orders: mpsc::UnboundedReceiver<Order>, mut arrivals: mpsc::Receiver<Arrival>) {
-        let mut due = HashMap::<PublicKey, Instant>::new();
+        let mut due = HashMap::<PeerId, Instant>::new();
         loop {
             let next = due
                 .values()
@@ -155,7 +161,7 @@ impl Agent {
                     if self.reflexive.due().is_some_and(|at| at <= now) {
                         self.asked_stun();
                     }
-                    let late: Vec<PublicKey> = due.iter().filter(|(_, at)| **at <= now).map(|(peer, _)| *peer).collect();
+                    let late: Vec<PeerId> = due.iter().filter(|(_, at)| **at <= now).map(|(peer, _)| *peer).collect();
                     for peer in late {
                         if let Some(peering) = self.peers.get_mut(&peer) {
                             let _ = peering.rtc.handle_input(Input::Timeout(now));
@@ -169,7 +175,7 @@ impl Agent {
 
     /// A datagram that arrived, handed to the peer whose state takes it — kept a while where none takes it yet; and
     /// each kept before tried again, as what came may have readied a peer to take it.
-    fn received(&mut self, arrival: Arrival, due: &mut HashMap<PublicKey, Instant>) {
+    fn received(&mut self, arrival: Arrival, due: &mut HashMap<PeerId, Instant>) {
         let before = self.reflexive.seen.clone();
         if self.reflexive.take(&arrival.datagram) {
             let mut seen: Vec<SocketAddr> = self.reflexive.seen.values().copied().collect();
@@ -192,7 +198,7 @@ impl Agent {
     }
 
     /// Whether a peer's state took `arrival` — drained after — or it is no datagram any could take.
-    fn taken(&mut self, arrival: &Arrival, due: &mut HashMap<PublicKey, Instant>) -> bool {
+    fn taken(&mut self, arrival: &Arrival, due: &mut HashMap<PeerId, Instant>) -> bool {
         let Ok(receive) = Receive::new(Protocol::Udp, arrival.source, arrival.destination, &arrival.datagram) else {
             return true;
         };
@@ -211,7 +217,7 @@ impl Agent {
     }
 
     /// The datagrams kept tried again: those a peer now takes taken, those past `EARLY_KEPT` let go of.
-    fn retried(&mut self, due: &mut HashMap<PublicKey, Instant>) {
+    fn retried(&mut self, due: &mut HashMap<PeerId, Instant>) {
         for (at, arrival) in std::mem::take(&mut self.early) {
             if at.elapsed() < EARLY_KEPT && !self.taken(&arrival, due) {
                 self.early.push_back((at, arrival));
@@ -246,7 +252,7 @@ impl Agent {
     }
 
     /// The candidates `found` after the peers' descriptions were given, added to each peer's state and sent it.
-    fn found(&mut self, found: &[Candidate], due: &mut HashMap<PublicKey, Instant>) {
+    fn found(&mut self, found: &[Candidate], due: &mut HashMap<PeerId, Instant>) {
         for peering in self.peers.values_mut() {
             for candidate in found {
                 if let Some(added) = peering.rtc.add_local_candidate(candidate.clone()) {
@@ -258,7 +264,7 @@ impl Agent {
     }
 
     /// The peer `peer`'s state `rtc` kept, its description `sdp` given back with where its later candidates come.
-    fn peering(&mut self, peer: PublicKey, rtc: Rtc, pending: Option<SdpPendingOffer>, sdp: String) -> Described {
+    fn peering(&mut self, peer: PeerId, rtc: Rtc, pending: Option<SdpPendingOffer>, sdp: String) -> Described {
         let (found, candidates) = mpsc::unbounded_channel();
         let peering = Peering {
             rtc,
@@ -270,7 +276,7 @@ impl Agent {
         Described { sdp, candidates }
     }
 
-    fn ordered(&mut self, order: Order, due: &mut HashMap<PublicKey, Instant>) {
+    fn ordered(&mut self, order: Order, due: &mut HashMap<PeerId, Instant>) {
         match order {
             Order::Offer { peer, reply } => {
                 let mut rtc = self.rtc();
@@ -307,6 +313,10 @@ impl Agent {
                     peering.rtc.add_remote_candidate(candidate);
                 }
             }
+            Order::Close { peer } => {
+                self.gone(peer, due);
+                return;
+            }
             Order::Send { peer, packet } => {
                 let Some(peering) = self.peers.get_mut(&peer) else { return };
                 let Some(id) = peering.channel else { return };
@@ -318,15 +328,15 @@ impl Agent {
         self.drained_all(due);
     }
 
-    fn drained_all(&mut self, due: &mut HashMap<PublicKey, Instant>) {
-        let peers: Vec<PublicKey> = self.peers.keys().copied().collect();
+    fn drained_all(&mut self, due: &mut HashMap<PeerId, Instant>) {
+        let peers: Vec<PeerId> = self.peers.keys().copied().collect();
         for peer in peers {
             self.drained(peer, due);
         }
     }
 
     /// The peer `peer`'s state drained of all it has to do, till it waits for its next time.
-    fn drained(&mut self, peer: PublicKey, due: &mut HashMap<PublicKey, Instant>) {
+    fn drained(&mut self, peer: PeerId, due: &mut HashMap<PeerId, Instant>) {
         loop {
             let Some(peering) = self.peers.get_mut(&peer) else { return };
             let Ok(output) = peering.rtc.poll_output() else {
@@ -365,7 +375,7 @@ impl Agent {
         }
     }
 
-    fn gone(&mut self, peer: PublicKey, due: &mut HashMap<PublicKey, Instant>) {
+    fn gone(&mut self, peer: PeerId, due: &mut HashMap<PeerId, Instant>) {
         self.peers.remove(&peer);
         due.remove(&peer);
         self.opened.send_modify(|open| {
@@ -376,7 +386,7 @@ impl Agent {
 
 #[cfg(test)]
 mod tests {
-    use net::SecretKey;
+    use crate::Keypair;
     use tokio::sync::oneshot;
 
     use super::*;
@@ -400,7 +410,7 @@ mod tests {
         let server: SocketAddr = "198.51.100.1:3478".parse().expect("an address");
         let mut agent = agent(server);
         let mut due = HashMap::new();
-        let peer = SecretKey::generate().public();
+        let peer = Keypair::generate().peer_id();
         let (reply, mut offered) = oneshot::channel();
         agent.ordered(Order::Offer { peer, reply }, &mut due);
         let mut described = offered.try_recv().expect("offered").expect("an offer");

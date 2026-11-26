@@ -1,162 +1,89 @@
-//! The relay protocol as a home speaks it, served here natively over a WebSocket: the tunnel's own endpoints prove
-//! their keys to it and reach each other through it, as they would through any relay.
+#[path = "support/wire.rs"]
+mod wire;
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
-
-use axum::extract::State;
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::routing::get;
 use bytes::Bytes;
-use futures_util::{SinkExt as _, StreamExt as _};
-use http::Request;
-use octoii_relay::protocol::{self, Challenge, Route};
-use octoii_tunnel::{EndpointAddr, RelayConfig, RelayUrl, SecretKey, Tunnel, Via};
-use tokio::sync::mpsc;
+use net_base::SecretKey;
+use octoii_relay::protocol::{self, AdmissionPolicy, Challenge, Refused, Route};
+use wire::answer;
 
-/// A home in memory: each proved key's sender, and how many frames it forwarded.
-#[derive(Clone, Default)]
-struct Home {
-    clients: Arc<Mutex<HashMap<net_base::PublicKey, mpsc::UnboundedSender<Bytes>>>>,
-    forwarded: Arc<AtomicUsize>,
-}
-
-async fn relay(upgrade: WebSocketUpgrade, State(home): State<Home>) -> axum::response::Response {
-    upgrade
-        .protocols(protocol::PROTOCOLS)
-        .on_upgrade(move |socket| client(socket, home))
-}
-
-async fn client(socket: WebSocket, home: Home) {
-    let (mut sink, mut stream) = socket.split();
-    let challenge = Challenge::new();
-    if sink.send(Message::Binary(challenge.frame())).await.is_err() {
-        return;
+#[test]
+fn relay_forwards_datagrams_and_batches_without_reading_their_payload() {
+    let from = SecretKey::from_bytes(&[1; 32]).public();
+    let to = SecretKey::from_bytes(&[2; 32]).public();
+    for (tag, next_tag, body) in [(4, 6, &[0, 1, 2, 3][..]), (5, 7, &[0, 0, 2, 1, 2, 3][..])] {
+        let mut frame = vec![tag];
+        frame.extend_from_slice(to.as_bytes());
+        frame.extend_from_slice(body);
+        let Route::Forward { to: addressee, frame: out } = protocol::route(&from, &frame).expect("forwarded") else {
+            panic!("expected a forwarded datagram");
+        };
+        assert_eq!(addressee, to);
+        assert_eq!(out[0], next_tag);
+        assert_eq!(&out[1..33], from.as_bytes());
+        assert_eq!(&out[33..], body);
     }
-    let Some(Ok(Message::Binary(answer))) = stream.next().await else {
-        return;
-    };
-    let Ok(key) = challenge.verify(&answer) else {
-        let _ = sink.send(Message::Binary(protocol::denied("signature invalid"))).await;
-        return;
-    };
-    let _ = sink.send(Message::Binary(protocol::confirmed())).await;
-    let (sender, mut outgoing) = mpsc::unbounded_channel();
-    home.clients.lock().expect("held").insert(key, sender.clone());
-    tokio::spawn(async move {
-        while let Some(frame) = outgoing.recv().await {
-            if sink.send(Message::Binary(frame)).await.is_err() {
-                return;
-            }
-        }
-    });
-    while let Some(Ok(message)) = stream.next().await {
-        let Message::Binary(frame) = message else { continue };
-        match protocol::route(&key, &frame) {
-            Ok(Route::Forward { to, frame }) => {
-                let target = home.clients.lock().expect("held").get(&to).cloned();
-                match target {
-                    Some(target) => {
-                        home.forwarded.fetch_add(1, Ordering::Relaxed);
-                        let _ = target.send(frame);
-                    }
-                    None => {
-                        let _ = sender.send(protocol::gone(&to));
-                    }
-                }
-            }
-            Ok(Route::Answer(frame)) => {
-                let _ = sender.send(frame);
-            }
-            Err(_) => {}
-        }
-    }
-    home.clients.lock().expect("held").remove(&key);
-}
-
-async fn home() -> (RelayUrl, Home) {
-    let home = Home::default();
-    let router = axum::Router::new()
-        .route(protocol::RELAY_PATH, get(relay))
-        .route(protocol::PROBE_PATH, get(|| async { "" }))
-        .route(protocol::PORTAL_PATH, get(|| async { http::StatusCode::NO_CONTENT }))
-        .with_state(home.clone());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bound");
-    let port = listener.local_addr().expect("an address").port();
-    tokio::spawn(async move { axum::serve(listener, router).await });
-    (format!("http://127.0.0.1:{port}").parse().expect("a URL"), home)
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn the_tunnel_s_endpoints_prove_their_keys_to_a_home_and_reach_each_other_through_it() {
-    let (url, home) = home().await;
-    let machine = Tunnel::builder(SecretKey::generate())
-        .relays(vec![RelayConfig::new(url.clone(), None)])
-        .bind()
-        .await
-        .expect("bound");
-    let device = Tunnel::builder(SecretKey::generate())
-        .relays(vec![RelayConfig::new(url.clone(), None)])
-        .bind()
-        .await
-        .expect("bound");
-    tokio::time::timeout(Duration::from_secs(10), machine.online())
-        .await
-        .expect("online in time");
-    let serving = machine.clone();
-    tokio::spawn(async move {
-        serving
-            .serve(tower::service_fn(|_request: Request<octoii_tunnel::Body>| async {
-                Ok::<_, std::convert::Infallible>(http::Response::new(http_body_util::Full::new(Bytes::from_static(b"here"))))
-            }))
-            .await;
-    });
-    let addr = EndpointAddr::new(machine.key()).with_relay_url(url);
-    let peer = tokio::time::timeout(Duration::from_secs(10), device.connect(addr))
-        .await
-        .expect("in time")
-        .expect("reached");
-    let answered = peer
-        .request(Request::get("/").body(Bytes::new()).expect("a request"))
-        .await
-        .expect("answered");
-    assert_eq!(answered.into_body(), Bytes::from_static(b"here"));
-    assert!(home.forwarded.load(Ordering::Relaxed) > 0, "the home carried their first packets");
-    assert_eq!(home.clients.lock().expect("held").len(), 2, "both proved their keys");
-    // Two places that can reach each other move their session off the relay, which told each where the other is.
-    let direct = async {
-        while peer.path().map(|path| path.via) != Some(Via::Direct) {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    };
-    tokio::time::timeout(Duration::from_secs(10), direct)
-        .await
-        .expect("a direct path in time");
-    device.close().await;
-    machine.close().await;
+    assert_eq!(
+        protocol::route(&from, &vec![0; protocol::FRAME_BYTES_MAX + 1]),
+        Err(Refused::TooLarge)
+    );
+    assert_eq!(protocol::route(&from, &[9, 1]), Err(Refused::Malformed));
+    let pong = Route::Answer(Bytes::from_static(&[10, 1, 2, 3, 4, 5, 6, 7, 8]));
+    assert_eq!(protocol::route(&from, &[9, 1, 2, 3, 4, 5, 6, 7, 8]), Ok(pong.clone()));
+    assert_eq!(protocol::route(&from, &[0x40, 9, 1, 2, 3, 4, 5, 6, 7, 8]), Ok(pong));
 }
 
 #[test]
-fn a_datagram_is_forwarded_with_the_sender_s_key_in_place_of_the_addressee_s_and_a_ping_answered() {
-    let from = SecretKey::generate().public();
-    let to = SecretKey::generate().public();
-    let mut frame = vec![4];
-    frame.extend_from_slice(to.as_bytes());
-    frame.extend_from_slice(&[0, 1, 2, 3]);
-    let Ok(Route::Forward { to: addressee, frame: out }) = protocol::route(&from, &frame) else {
-        panic!("forwarded")
-    };
-    assert_eq!(addressee, to);
-    assert_eq!(out[0], 6);
-    assert_eq!(&out[1..33], from.as_bytes());
-    assert_eq!(&out[33..], &[0, 1, 2, 3]);
-    let ping = [9, 1, 2, 3, 4, 5, 6, 7, 8];
+fn open_and_allowlist_require_a_valid_challenge_proof() {
+    let challenge = Challenge([4; 16]);
+    let key = SecretKey::from_bytes(&[1; 32]);
+    let peer = key.public();
+    let frame = answer(challenge, &key);
+    let home = "relay.example";
+    let open = AdmissionPolicy::default();
+    let allowlist = AdmissionPolicy::AllowPeers([peer].into());
+    let empty = AdmissionPolicy::from_settings(None, Some("")).expect("empty allowlist");
+    assert_eq!(challenge.authenticate(&frame, &open, home, None, 0), Ok(peer));
+    assert_eq!(challenge.authenticate(&frame, &allowlist, home, None, 0), Ok(peer));
+    assert_eq!(challenge.authenticate(&frame, &empty, home, None, 0), Err(Refused::AdmissionDenied));
     assert_eq!(
-        protocol::route(&from, &ping),
-        Ok(Route::Answer(Bytes::from_static(&[10, 1, 2, 3, 4, 5, 6, 7, 8])))
+        Challenge([5; 16]).authenticate(&frame, &open, home, None, 0),
+        Err(Refused::NotProved)
     );
-    assert_eq!(protocol::route(&from, &[9, 1]), Err(protocol::Refused::Malformed));
-    assert_eq!(Challenge::new().verify(&[1, 0]), Err(protocol::Refused::Malformed));
+    assert_eq!(challenge.verify(&[1, 0]), Err(Refused::Malformed));
+}
+
+#[test]
+fn signed_grant_binds_peer_home_and_expiration() {
+    let challenge = Challenge([4; 16]);
+    let peer_key = SecretKey::from_bytes(&[1; 32]);
+    let issuer = SecretKey::from_bytes(&[2; 32]);
+    let other_peer = SecretKey::from_bytes(&[3; 32]);
+    let peer = peer_key.public();
+    let frame = answer(challenge, &peer_key);
+    let wrong_frame = answer(challenge, &other_peer);
+    let home = "relay.example";
+    let token = protocol::issue_token(&issuer, &peer, home, 10);
+    let wrong_signer = protocol::issue_token(&other_peer, &peer, home, 10);
+    let mut tampered = token.as_bytes().to_owned();
+    tampered[40] = if tampered[40] == b'A' { b'B' } else { b'A' };
+    let tampered = std::str::from_utf8(&tampered).expect("ASCII token");
+    let policy = AdmissionPolicy::SignedToken {
+        verifying_key: issuer.public(),
+    };
+
+    assert_eq!(challenge.authenticate(&frame, &policy, home, Some(&token), 9), Ok(peer));
+    for (frame, home, token, now) in [
+        (&frame, home, None, 9),
+        (&frame, home, Some(token.as_str()), 10),
+        (&frame, "other.example", Some(token.as_str()), 9),
+        (&wrong_frame, home, Some(token.as_str()), 9),
+        (&frame, home, Some(wrong_signer.as_str()), 9),
+        (&frame, home, Some(tampered), 9),
+        (&frame, home, Some("malformed"), 9),
+    ] {
+        assert_eq!(
+            challenge.authenticate(frame, &policy, home, token, now),
+            Err(Refused::AdmissionDenied)
+        );
+    }
 }

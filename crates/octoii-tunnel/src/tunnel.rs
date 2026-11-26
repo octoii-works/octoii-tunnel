@@ -1,161 +1,419 @@
-//! A place on the tunnel: the endpoint of a key, at home on its relays, which dials and is dialled by keys alone — no
-//! service outside is asked where a key is: a device knows the machine's key and relay from the pairing that gave them.
+//! The endpoint, its incoming ALPNs, and the sessions registered for each peer.
 
-use net::endpoint::{BindError, ConnectError, presets};
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use net::endpoint::{Closed, Connection, ConnectionError, Incoming, WeakConnectionHandle, presets};
 use net::tls::CaTlsConfig;
-use net::{Endpoint, EndpointAddr, PublicKey, RelayConfig, RelayMap, RelayMode, SecretKey};
+use net::{Endpoint, RelayMode};
+use rustls_pki_types::CertificateDer;
 
-use crate::peer::Peer;
+use crate::ice::{Ice, Negotiation, SIGNAL_CLOSED, Side};
+use crate::router::validate_alpn;
+use crate::session::selected_path;
+use crate::{AuthDecision, ICE_ALPN, Keypair, Path, PeerAddr, PeerId, REVOKED_CODE, RelayEndpoint, Router, Session, UNAUTHORIZED_CODE};
 
-/// The protocol the tunnel's sessions speak: HTTP/3.
-pub const ALPN: &[u8] = b"h3";
-
-/// The STUN server a place asks where its sockets are seen from outside, where it is told none.
+/// The default STUN server for ICE candidate discovery.
 pub const STUN_SERVER: &str = "stun.cloudflare.com:3478";
 
-/// A place on the tunnel, and its ICE.
+const REVOKED: &[u8] = b"peer disconnected";
+
+/// A shared endpoint for direct, relay, and ICE sessions.
 #[derive(Debug, Clone)]
-pub struct Tunnel {
-    pub(crate) endpoint: Endpoint,
-    pub(crate) ice: crate::ice::Ice,
+pub struct Tunnel(Arc<Bound>);
+
+#[derive(Debug)]
+struct Bound {
+    endpoint: Endpoint,
+    ice: Option<Ice>,
+    peers: Mutex<Peers>,
+    serving: tokio::sync::Mutex<()>,
 }
 
-/// Why a place on the tunnel was not had, or a peer not reached.
+type Peers = HashMap<PeerId, HashMap<usize, Tracked>>;
+
+#[derive(Debug)]
+struct Tracked {
+    connection: WeakConnectionHandle,
+    kind: SessionKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionKind {
+    Application,
+    Signaling,
+}
+
+/// An error binding the endpoint or dialing a peer.
 #[derive(Debug, thiserror::Error)]
 pub enum TunnelError {
-    #[error(transparent)]
-    Bind(#[from] BindError),
-    #[error(transparent)]
-    Connect(#[from] ConnectError),
-    #[error(transparent)]
-    Http(#[from] h3::error::ConnectionError),
+    #[error("could not bind the endpoint: {0}")]
+    Bind(#[source] Box<dyn std::error::Error + Send + Sync>),
+    #[error("could not connect to the peer: {0}")]
+    Connect(#[source] Box<dyn std::error::Error + Send + Sync>),
+    #[error("ALPN must be 1 to 255 bytes")]
+    InvalidAlpn,
+    #[error("the ICE signaling ALPN is reserved")]
+    ReservedAlpn,
 }
 
-/// What a place on the tunnel is built of: its key, its relays — each by its address, and whether it tells a client
-/// its public address over QUIC, as a relay on a machine of its own does and one on Workers cannot — and the
-/// authorities whose certificates of relays it trusts.
+/// Configuration for a tunnel that has yet to bind.
 #[derive(Debug)]
 pub struct Builder {
-    key: SecretKey,
-    relays: Vec<RelayConfig>,
-    trust: Option<CaTlsConfig>,
+    key: Keypair,
+    relays: Vec<RelayEndpoint>,
+    trust: Option<Vec<CertificateDer<'static>>>,
+    #[cfg(not(target_family = "wasm"))]
     direct: bool,
-    stun: Vec<String>,
+    stun: Option<Vec<String>>,
+    alpns: Vec<Vec<u8>>,
 }
 
 impl Builder {
-    /// At home on the nearest of `relays`; reached directly alone, where none.
+    /// Configures the endpoint's home relays and their local admission credentials.
     #[must_use]
-    pub fn relays(mut self, relays: Vec<RelayConfig>) -> Self {
+    pub fn relays(mut self, relays: Vec<RelayEndpoint>) -> Self {
         self.relays = relays;
         self
     }
 
-    /// Trusting the authorities `trust` gives of relays' certificates, in place of the web's.
+    /// Uses these certificate authorities to verify relay TLS.
     #[must_use]
-    pub fn trust(mut self, trust: CaTlsConfig) -> Self {
-        self.trust = Some(trust);
+    pub fn trust_roots(mut self, roots: Vec<CertificateDer<'static>>) -> Self {
+        self.trust = Some(roots);
         self
     }
 
-    /// Asking the STUN servers `stun`, by their names, where its sockets are seen from outside — none, asking none — in
-    /// place of `STUN_SERVER`.
+    /// Configures the STUN servers used by ICE. An empty list gathers host candidates only.
     #[must_use]
     pub fn stun(mut self, stun: Vec<String>) -> Self {
-        self.stun = stun;
+        self.stun = Some(stun);
         self
     }
 
-    /// Reaching peers through relays and ICE alone, never straight to their addresses — as a test of ICE has it.
+    /// Disables the WebRTC transport and the reserved signaling protocol.
+    #[must_use]
+    pub fn without_ice(mut self) -> Self {
+        self.stun = None;
+        self
+    }
+
+    /// Disables native QUIC-over-UDP paths. Relay and ICE paths remain available.
+    #[cfg(not(target_family = "wasm"))]
     #[must_use]
     pub fn without_direct_paths(mut self) -> Self {
         self.direct = false;
         self
     }
 
-    /// The place, its sockets bound.
+    /// Sets the incoming application ALPNs advertised from the moment the endpoint binds.
+    #[must_use]
+    pub fn alpns(mut self, alpns: Vec<Vec<u8>>) -> Self {
+        self.alpns = alpns;
+        self
+    }
+
+    /// Advertises the router's ALPNs from the moment the endpoint binds.
+    #[must_use]
+    pub fn router(self, router: &Router) -> Self {
+        self.alpns(router.alpns())
+    }
+
+    /// Binds the endpoint and starts its transports.
     ///
     /// # Errors
-    /// Where its sockets cannot be bound.
+    /// Returns an error for an invalid application ALPN or if the endpoint cannot bind.
     pub async fn bind(self) -> Result<Tunnel, TunnelError> {
+        for alpn in &self.alpns {
+            validate_alpn(alpn)?;
+        }
         let relay_mode = if self.relays.is_empty() {
             RelayMode::Disabled
         } else {
-            RelayMode::Custom(self.relays.into_iter().collect::<RelayMap>())
+            RelayMode::Custom(self.relays.into_iter().map(RelayEndpoint::into_config).collect())
         };
+        let ice = self.stun.map(|stun| Ice::start(self.key.peer_id(), &stun));
         let mut builder = Endpoint::builder(presets::Minimal)
-            .secret_key(self.key.clone())
-            .alpns(vec![ALPN.to_vec()])
+            .secret_key(self.key.0)
+            .alpns(with_ice_alpn(self.alpns, ice.as_ref()))
             .relay_mode(relay_mode);
-        if let Some(trust) = self.trust {
-            builder = builder.ca_tls_config(trust);
+        if let Some(roots) = self.trust {
+            builder = builder.ca_tls_config(CaTlsConfig::custom_roots(roots));
         }
         #[cfg(not(target_family = "wasm"))]
         if !self.direct {
             builder = builder.clear_ip_transports();
         }
-        let ice = crate::ice::Ice::start(self.key.public(), &self.stun);
-        builder = builder
-            .add_custom_transport(std::sync::Arc::new(ice.clone()))
-            .address_lookup(ice.lookup());
-        Ok(Tunnel {
-            endpoint: builder.bind().await?,
+        if let Some(ice) = &ice {
+            builder = builder.add_custom_transport(Arc::new(ice.clone())).address_lookup(ice.lookup());
+        }
+        let endpoint = builder.bind().await.map_err(|error| TunnelError::Bind(Box::new(error)))?;
+        Ok(Tunnel(Arc::new(Bound {
+            endpoint,
             ice,
-        })
+            peers: Mutex::default(),
+            serving: tokio::sync::Mutex::new(()),
+        })))
     }
 }
 
 impl Tunnel {
-    /// The place of `key`, to be built.
     #[must_use]
-    pub fn builder(key: SecretKey) -> Builder {
+    pub fn builder(key: Keypair) -> Builder {
         Builder {
             key,
             relays: Vec::new(),
             trust: None,
+            #[cfg(not(target_family = "wasm"))]
             direct: true,
-            stun: vec![STUN_SERVER.to_owned()],
+            stun: Some(vec![STUN_SERVER.to_owned()]),
+            alpns: Vec::new(),
         }
     }
 
-    /// Its key, by which it is reached.
     #[must_use]
-    pub fn key(&self) -> PublicKey {
-        self.endpoint.id()
+    pub fn peer_id(&self) -> PeerId {
+        PeerId::from_iroh(self.0.endpoint.id())
     }
 
-    /// Where it is reached as it knows now: its key, its home relay and its direct addresses.
+    /// Returns the endpoint's current relay and direct addresses for sharing with other peers.
     #[must_use]
-    pub fn addr(&self) -> EndpointAddr {
-        self.endpoint.addr()
+    pub fn addr(&self) -> PeerAddr {
+        PeerAddr::from_iroh(self.0.endpoint.addr())
     }
 
-    /// Where it is seen from outside, as STUN servers said: the addresses a peer behind another NAT reaches it at,
-    /// where its own NAT lets it.
+    /// Returns the server-reflexive addresses gathered by ICE.
     #[must_use]
-    pub fn seen_from_outside(&self) -> Vec<std::net::SocketAddr> {
-        self.ice.seen_from_outside()
+    pub fn seen_from_outside(&self) -> Vec<SocketAddr> {
+        self.0.ice.as_ref().map_or_else(Vec::new, Ice::seen_from_outside)
     }
 
-    /// Waits till it is reached at its home relay.
+    /// Waits for the endpoint to come online at its home relay.
     pub async fn online(&self) {
-        self.endpoint.online().await;
+        self.0.endpoint.online().await;
     }
 
-    /// The peer at `addr`, its session opened.
+    /// Dials a session for an application protocol and starts ICE signaling in the background.
     ///
     /// # Errors
-    /// Where it cannot be reached, or speaks no HTTP/3.
-    pub async fn connect(&self, addr: impl Into<EndpointAddr>) -> Result<Peer, TunnelError> {
-        let connection = self.endpoint.connect(addr, ALPN).await?;
-        let peer = Peer::open(connection).await?;
-        let (ice, offering) = (self.ice.clone(), peer.clone());
-        n0_future::task::spawn(async move { ice.offer_to(offering).await });
-        Ok(peer)
+    /// Returns an error if the ALPN is invalid or the peer cannot be reached.
+    pub async fn connect(&self, addr: impl Into<PeerAddr>, alpn: &[u8]) -> Result<Session, TunnelError> {
+        validate_alpn(alpn)?;
+        let addr = addr.into().to_iroh();
+        let connection = self
+            .0
+            .endpoint
+            .connect(addr.clone(), alpn)
+            .await
+            .map_err(|error| TunnelError::Connect(Box::new(error)))?;
+        let session = Session::new(connection);
+        let negotiation = {
+            let mut peers = self.0.peers();
+            self.0.track(&mut peers, &session, SessionKind::Application);
+            self.0.ice.as_ref().and_then(|ice| ice.negotiate(session.peer(), Side::Offer))
+        };
+        if let Some(negotiation) = negotiation {
+            self.offer(addr, negotiation);
+        }
+        Ok(session)
     }
 
-    /// Leaves the tunnel: every session closed.
+    fn offer(&self, addr: net::EndpointAddr, negotiation: Negotiation) {
+        let endpoint = self.0.endpoint.clone();
+        let bound = Arc::downgrade(&self.0);
+        n0_future::task::spawn(async move {
+            let connection = tokio::select! {
+                () = negotiation.cancelled() => return,
+                connection = endpoint.connect(addr, ICE_ALPN) => connection,
+            };
+            let (Ok(connection), Some(bound)) = (connection, bound.upgrade()) else {
+                return;
+            };
+            let session = Session::new(connection);
+            {
+                let mut peers = bound.peers();
+                if !negotiation.is_current() {
+                    session.close(SIGNAL_CLOSED, b"ICE signaling cancelled");
+                    return;
+                }
+                bound.track(&mut peers, &session, SessionKind::Signaling);
+            }
+            drop(bound);
+            drop(endpoint);
+            negotiation.run(session).await;
+        });
+    }
+
+    /// Runs the router until the endpoint closes.
+    pub async fn serve(&self, router: Router) {
+        let _serving = self.0.serving.lock().await;
+        self.0.endpoint.set_alpns(with_ice_alpn(router.alpns(), self.0.ice.as_ref()));
+        let router = Arc::new(router);
+        while let Some(incoming) = self.0.endpoint.accept().await {
+            let tunnel = self.clone();
+            let router = Arc::clone(&router);
+            n0_future::task::spawn(async move { tunnel.accept(&router, incoming).await });
+        }
+    }
+
+    async fn accept(&self, router: &Router, incoming: Incoming) {
+        let Ok(connection) = incoming.await else { return };
+        let session = Session::new(connection);
+        let negotiation = {
+            let peer = session.peer();
+            let mut peers = self.0.peers();
+            if let AuthDecision::Deny(reason) = router.authorizer.authorize(peer, session.alpn()) {
+                session.close(UNAUTHORIZED_CODE, reason.as_bytes());
+                return;
+            }
+            if session.alpn() == ICE_ALPN {
+                let Some(negotiation) = self.0.ice.as_ref().and_then(|ice| ice.negotiate(peer, Side::Answer)) else {
+                    session.close(SIGNAL_CLOSED, b"ICE signaling unavailable");
+                    return;
+                };
+                self.0.track(&mut peers, &session, SessionKind::Signaling);
+                Some(negotiation)
+            } else {
+                self.0.track(&mut peers, &session, SessionKind::Application);
+                None
+            }
+        };
+        if let Some(negotiation) = negotiation {
+            negotiation.run(session).await;
+        } else if let Some(handler) = router.routes.get(session.alpn()) {
+            handler.handle(session).await;
+        }
+    }
+
+    /// Closes all live sessions with this peer and cancels its ICE state.
+    pub fn disconnect(&self, peer: PeerId) {
+        self.0.disconnect(&mut self.0.peers(), peer);
+    }
+
+    /// Takes a peer and selected-path snapshot of the live connections.
+    #[must_use]
+    pub fn connected_peers(&self) -> Vec<(PeerId, Option<Path>)> {
+        let peers = self.0.peers();
+        let mut connected: Vec<_> = peers
+            .iter()
+            .filter_map(|(&peer, sessions)| {
+                let mut live = sessions.values().filter_map(Tracked::live);
+                let first = live.next()?;
+                let path = std::iter::once(first)
+                    .chain(live)
+                    .filter_map(|connection| selected_path(&connection))
+                    .min_by_key(|path| path.rtt);
+                Some((peer, path))
+            })
+            .collect();
+        connected.sort_unstable_by_key(|&(peer, _)| peer);
+        connected
+    }
+
+    /// Closes the endpoint and cancels all ICE signaling.
     pub async fn close(&self) {
-        self.endpoint.close().await;
+        self.0.endpoint.close().await;
+        self.0.peers().clear();
+        if let Some(ice) = &self.0.ice {
+            ice.close_all();
+        }
     }
 }
+
+impl Bound {
+    fn peers(&self) -> MutexGuard<'_, Peers> {
+        self.peers.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn track(self: &Arc<Self>, peers: &mut Peers, session: &Session, kind: SessionKind) {
+        let peer = session.peer();
+        let id = session.connection.stable_id();
+        let handle = session.connection.weak_handle();
+        peers.entry(peer).or_default().insert(
+            id,
+            Tracked {
+                connection: handle.clone(),
+                kind,
+            },
+        );
+        let bound = Arc::downgrade(self);
+        let closed = handle.closed();
+        n0_future::task::spawn(async move {
+            let closed = closed.await;
+            if let Some(bound) = bound.upgrade() {
+                bound.remove(peer, id, closed.as_ref());
+            }
+            drop(handle);
+        });
+    }
+
+    fn disconnect(&self, peers: &mut Peers, peer: PeerId) {
+        if let Some(sessions) = peers.remove(&peer) {
+            for tracked in sessions.into_values() {
+                tracked.close(REVOKED_CODE, REVOKED);
+            }
+        }
+        if let Some(ice) = &self.ice {
+            ice.close(peer);
+        }
+    }
+
+    fn remove(&self, peer: PeerId, id: usize, close: Option<&Closed>) {
+        let mut peers = self.peers();
+        let Some(sessions) = peers.get_mut(&peer) else { return };
+        let Some(tracked) = sessions.remove(&id) else { return };
+        // The signaling connection still carries revocation if an application session loses its ICE transport
+        // before it can send a QUIC close packet.
+        if tracked.kind == SessionKind::Signaling
+            && matches!(
+                close.map(|close| &close.reason),
+                Some(ConnectionError::ApplicationClosed(reason)) if reason.error_code.into_inner() == u64::from(REVOKED_CODE)
+            )
+        {
+            self.disconnect(&mut peers, peer);
+            return;
+        }
+        if tracked.kind == SessionKind::Application && !sessions.values().any(|tracked| tracked.kind == SessionKind::Application) {
+            if let Some(ice) = &self.ice {
+                ice.close(peer);
+            }
+            for tracked in sessions.drain().map(|(_, tracked)| tracked) {
+                tracked.close(SIGNAL_CLOSED, b"last application session closed");
+            }
+        }
+        if sessions.is_empty() {
+            peers.remove(&peer);
+        }
+    }
+}
+
+impl Drop for Bound {
+    fn drop(&mut self) {
+        if let Some(ice) = &self.ice {
+            ice.close_all();
+        }
+    }
+}
+
+impl Tracked {
+    fn live(&self) -> Option<Connection> {
+        self.connection.upgrade().filter(|conn| conn.close_reason().is_none())
+    }
+
+    fn close(self, code: u32, reason: &[u8]) {
+        if let Some(connection) = self.connection.upgrade() {
+            connection.close(net::endpoint::VarInt::from_u32(code), reason);
+        }
+    }
+}
+
+fn with_ice_alpn(mut alpns: Vec<Vec<u8>>, ice: Option<&Ice>) -> Vec<Vec<u8>> {
+    if ice.is_some() {
+        alpns.push(ICE_ALPN.to_vec());
+    }
+    alpns
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests;
