@@ -4,7 +4,7 @@ members = ["crates/*"]
 
 [workspace.package]
 edition = "2024"
-rust-version = "1.99"
+rust-version = "1.100"
 license = "MIT"
 publish = false
 
@@ -21,14 +21,13 @@ pedantic = { level = "warn", priority = -1 }
 opt-level = 2
 
 # HTTP/3 at its newest commit: WebSocket over HTTP/3 (RFC 9220) is past its last release.
-# The endpoint from our fork of it, its crates all from one commit, upstream's names kept so merges from upstream stay
-# small: a custom transport's address found while connected opens a path. Our crates name it `net`.
 [patch.crates-io]
 h3 = { git = "https://github.com/hyperium/h3", rev = "43745ad87e95b0c035ac9c547aad467303213425" }
-iroh = { git = "https://github.com/octoii-works/iroh", rev = "15222d834e2118a046975753d3e48aeb8537875e" }
-iroh-base = { git = "https://github.com/octoii-works/iroh", rev = "15222d834e2118a046975753d3e48aeb8537875e" }
-iroh-dns = { git = "https://github.com/octoii-works/iroh", rev = "15222d834e2118a046975753d3e48aeb8537875e" }
-iroh-relay = { git = "https://github.com/octoii-works/iroh", rev = "15222d834e2118a046975753d3e48aeb8537875e" }
+# The 1.5.0 fork opens a custom path when lookup yields its address mid-connection.
+# The endpoint's path dependencies share its source to keep their public types identical.
+iroh = { git = "https://github.com/octoii-works/iroh", rev = "82a699efd86a4f7194f7dbc1c50d1d7a21650b84" }
+iroh-base = { git = "https://github.com/octoii-works/iroh", rev = "82a699efd86a4f7194f7dbc1c50d1d7a21650b84" }
+iroh-relay = { git = "https://github.com/octoii-works/iroh", rev = "82a699efd86a4f7194f7dbc1c50d1d7a21650b84" }
 
 # The tunnel's WebAssembly is what a browser loads before it reaches a machine: optimized for size, linked whole.
 [profile.wasm]
