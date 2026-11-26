@@ -1,10 +1,14 @@
 # octoii-tunnel
 
-Sessions between a person's devices and their machines, end to end encrypted by their keys: QUIC with multipath over a
-relay, direct paths and ICE through NATs, speaking HTTP/3, in Rust.
+A general-purpose, key-addressed, end-to-end encrypted P2P + Relay + ICE multipath QUIC transport framework in Rust (macOS, iOS, Linux, Windows, and browser WebAssembly).
 
-- `crates/octoii-tunnel` — a place on the tunnel: dial and serve by key, requests and WebSockets over HTTP/3, ICE.
-- `crates/octoii-relay` — the relay as a Cloudflare Worker, a Durable Object per machine.
-- `crates/octoii-tunnel-wasm` — the tunnel in a browser, as WebAssembly.
+- `crates/octoii-tunnel` — protocol-agnostic QUIC transport core: Ed25519 `PeerId`/`Keypair`, single-endpoint multi-ALPN `Router`, connection-level `Authorizer` & instant `disconnect(peer)`, `Session` streams & datagrams, live `watch_path()` telemetry, bounded binary `FramedStream`, and built-in QUIC ICE signaling (`octoii-tunnel/ice/v1`) over native `str0m` and browser WebRTC.
+- `crates/octoii-tunnel-h3` — optional HTTP/3 + RFC 9220 WebSocket + `tower::Service` adapter over `octoii-tunnel`.
+- `crates/octoii-tunnel-tcp` — optional allowlisted named-service TCP port forwarding & raw byte-stream bridge over `octoii-tunnel`.
+- `crates/octoii-tunnel-wasm` — browser WebAssembly SDK exposing raw streams and optional HTTP/3 + WebSocket sessions.
+- `crates/octoii-relay` — pure zero-trust blind datagram relay (`iroh-relay` protocol + optional `AdmissionPolicy`), deployable as a Cloudflare Workers Hibernating Durable Object or a self-hosted native server.
 
-`cargo test` runs the tests; CI also checks formatting and clippy's lints, natively and for `wasm32-unknown-unknown`.
+## Documentation
+
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Layered v2 architecture, protocol-agnostic core, decoupled QUIC ICE, admission/revocation, and Octoii integration pattern.
+- [docs/IMPLEMENTATION_SPEC.md](docs/IMPLEMENTATION_SPEC.md) — Crate-by-crate engineering specification, `iroh 1.5.0` target, and cross-platform verification checklist.
