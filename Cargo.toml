@@ -11,7 +11,7 @@ readme = "README.md"
 publish = ["crates-io"]
 
 [workspace.dependencies]
-octoii-e2ee = { git = "https://github.com/octoii-works/octoii-e2ee", rev = "f8d777de8f6688a53ab15f048522a9e05fbc4abe", version = "1.0.0", default-features = false }
+octoii-e2ee = { git = "https://github.com/octoii-works/octoii-e2ee", tag = "v0.0.1", version = "0.0.1", default-features = false }
 octoii-tunnel = { version = "0.0.1", path = "crates/octoii-tunnel" }
 octoii-tunnel-h3 = { version = "0.0.1", path = "crates/octoii-tunnel-h3" }
 

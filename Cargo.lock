@@ -2687,8 +2687,8 @@ dependencies = [
 
 [[package]]
 name = "octoii-e2ee"
-version = "1.0.0"
-source = "git+https://github.com/octoii-works/octoii-e2ee?rev=f8d777de8f6688a53ab15f048522a9e05fbc4abe#f8d777de8f6688a53ab15f048522a9e05fbc4abe"
+version = "0.0.1"
+source = "git+https://github.com/octoii-works/octoii-e2ee?tag=v0.0.1#edadc87f690fe715dae6e192c7bd5809d536a7db"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm-siv",
