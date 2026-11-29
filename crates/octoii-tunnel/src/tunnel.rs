@@ -52,6 +52,8 @@ enum SessionKind {
 /// An error binding the endpoint or dialing a peer.
 #[derive(Debug, thiserror::Error)]
 pub enum TunnelError {
+    #[error(transparent)]
+    InvalidPeerKey(#[from] crate::KeyError),
     #[error("could not discover home relays: {0}")]
     RelayDiscovery(#[source] std::io::Error),
     #[error("could not bind the endpoint: {0}")]
@@ -283,7 +285,7 @@ impl Tunnel {
         if let Some(router) = &self.0.relay_router {
             router.route(addr.peer, &mut addr.relays);
         }
-        let addr = addr.to_iroh();
+        let addr = addr.to_iroh()?;
         let connection = self
             .0
             .endpoint

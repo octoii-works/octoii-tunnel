@@ -8,7 +8,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use url::Url;
 use zeroize::ZeroizeOnDrop;
 
-/// A validated Ed25519 public key in its 32-byte representation.
+/// The 32-byte representation of an Ed25519 public key.
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash)]
 #[repr(transparent)]
 pub struct PeerId([u8; 32]);
@@ -43,8 +43,22 @@ impl PeerId {
         Self(*key.as_bytes())
     }
 
-    pub(crate) fn to_iroh(self) -> net::PublicKey {
-        net::PublicKey::from_bytes(self.as_bytes()).expect("validated peer key")
+    pub(crate) fn to_iroh(self) -> Result<net::PublicKey, KeyError> {
+        net::PublicKey::from_bytes(self.as_bytes()).map_err(|_| KeyError)
+    }
+}
+
+#[cfg(feature = "e2ee")]
+impl From<octoii_e2ee::DeviceId> for PeerId {
+    fn from(device: octoii_e2ee::DeviceId) -> Self {
+        Self(device.0)
+    }
+}
+
+#[cfg(feature = "e2ee")]
+impl From<PeerId> for octoii_e2ee::DeviceId {
+    fn from(peer: PeerId) -> Self {
+        Self(peer.to_bytes())
     }
 }
 
@@ -228,15 +242,15 @@ impl PeerAddr {
         self
     }
 
-    pub(crate) fn to_iroh(&self) -> net::EndpointAddr {
+    pub(crate) fn to_iroh(&self) -> Result<net::EndpointAddr, KeyError> {
         let relays = self.relays.iter().map(|relay| net::TransportAddr::Relay(relay.url.clone().into()));
         let direct = self.direct.iter().copied().map(net::TransportAddr::Ip);
-        net::EndpointAddr::from_parts(
-            self.peer.to_iroh(),
+        Ok(net::EndpointAddr::from_parts(
+            self.peer.to_iroh()?,
             relays
                 .chain(direct)
                 .chain(self.custom.iter().cloned().map(net::TransportAddr::Custom)),
-        )
+        ))
     }
 
     pub(crate) fn from_iroh(addr: net::EndpointAddr) -> Self {

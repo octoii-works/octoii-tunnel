@@ -163,7 +163,28 @@ payload length and retained fragment count.
 
 `PeerId` and `Keypair` expose the 32-byte Ed25519 public key and secret seed via `as_bytes` and `to_bytes`.
 Importing a peer key validates it, and the backend derives its signing key at bind. The transport can be adopted
-independently of `octoii-e2ee`. A future `e2ee` feature can use these byte interfaces after that crate is available.
+independently of `octoii-e2ee`.
+
+### Optional signed-roster and relay admission
+
+Enable `octoii-tunnel/e2ee` for byte-for-byte `PeerId` and `octoii_e2ee::DeviceId` conversions and
+`E2eeAuthorizer::new(roster, authority, required_permission)`. Conversion preserves the raw key bytes and dialing
+validates the Ed25519 key before contacting the peer. Install the authorizer with `RouterBuilder::admission_policy`.
+The authorizer verifies the roster authority's signature and checks the already authenticated QUIC identity against
+the roster's device permissions. Supply the current trusted roster snapshot for the scope. QUIC handshake admission
+uses the peer key, while `AuthVerifier` evaluates signed objects.
+
+Enable `octoii-relay/e2ee` to configure
+`AdmissionPolicy::Custom(Arc::new(SignedRequestAdmission::new(verifier, scope, permission, max_skew_ms, capacity)))`.
+Sign a `SignedRequest` with the connecting device key, `RELAY_ADMISSION_ACTION`, the digest from
+`relay_admission_digest(canonical_hostname)`, and a fresh random 16-byte nonce. The relay compares the request writer
+to the challenge-proven peer ID, verifies authorization and freshness, and consumes the nonce under a lock.
+`encode_admission_token` produces the base64url credential for the Bearer header or WebSocket query.
+
+Issue a fresh credential for each relay connection, including reconnects. Replay state is bounded and shared by
+connections using the same verifier instance. Deployments that need replay protection across replicas or restarts
+need shared, persistent nonce storage. This integration is configured programmatically. The stock native binary
+and Worker continue to load their existing admission modes from environment settings.
 
 ---
 

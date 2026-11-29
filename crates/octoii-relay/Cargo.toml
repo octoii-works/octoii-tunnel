@@ -22,9 +22,12 @@ required-features = ["native"]
 
 [features]
 default = ["native"]
+e2ee = ["dep:ed25519-dalek", "dep:octoii-e2ee"]
 native = ["dep:axum", "dep:subtle", "dep:tokio", "dep:tokio-util"]
 
 [dependencies]
+ed25519-dalek = { version = "2.2.0", default-features = false, optional = true }
+octoii-e2ee = { workspace = true, optional = true }
 base64 = "0.22.1"
 blake3 = "1.8.7"
 bytes = "1.12.1"

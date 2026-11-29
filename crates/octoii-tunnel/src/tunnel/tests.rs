@@ -189,7 +189,7 @@ async fn authorization_runs_before_application_and_ice_handlers() {
         let signaling = device
             .0
             .endpoint
-            .connect(machine.addr().to_iroh(), ICE_ALPN)
+            .connect(machine.addr().to_iroh().expect("valid endpoint address"), ICE_ALPN)
             .await
             .expect("ICE TLS handshake");
         assert_closed(&Session::new(signaling).closed().await, UNAUTHORIZED_CODE);
@@ -321,4 +321,72 @@ async fn packet_io_bind_errors_reach_the_tunnel_builder() {
         .expect_err("custom packet I/O failed");
     assert!(matches!(error, TunnelError::Bind(_)));
     assert!(called.load(Ordering::Relaxed));
+}
+
+#[cfg(feature = "e2ee")]
+#[tokio::test]
+async fn signed_roster_admits_only_granted_handshake_peers() {
+    use ed25519_dalek::SigningKey;
+    use octoii_e2ee::{DeviceId, DeviceRoster, Permission, RosterDevice, ScopeId, ScopeKeyMode};
+
+    timeout(DEADLINE, async {
+        let relay = Relay::start().await;
+        let device_key = Keypair::generate();
+        let peer = device_key.peer_id();
+        let device_id = DeviceId::from(peer);
+        assert_eq!(PeerId::from(device_id), peer);
+
+        let authority = SigningKey::from_bytes(&[42; 32]);
+        let mut roster = DeviceRoster::new(ScopeId([1; 16]), 0, 0, ScopeKeyMode::Derived);
+        roster.devices.insert(
+            device_id,
+            RosterDevice {
+                agreement_key: [0; 32],
+                permissions: [Permission::Read].into(),
+            },
+        );
+        assert!(crate::E2eeAuthorizer::new(roster.clone(), &authority.verifying_key(), Permission::Read).is_err());
+        roster.sign(&authority).expect("sign roster");
+        let policy = crate::E2eeAuthorizer::new(roster, &authority.verifying_key(), Permission::Read).expect("verified roster");
+
+        let (send, mut accepted) = mpsc::unbounded_channel();
+        let routes = Router::builder().admission_policy(policy).route(ALPN, Capture(send)).build();
+        let machine = relay
+            .tunnel(Keypair::generate())
+            .without_ice()
+            .router(&routes)
+            .bind()
+            .await
+            .expect("bind server");
+        let device = relay.tunnel(device_key).without_ice().bind().await.expect("bind listed peer");
+        let outsider = relay.tunnel(Keypair::generate()).without_ice().bind().await.expect("bind outsider");
+        let task = start(&machine, routes);
+        machine.online().await;
+
+        let session = outsider.connect(machine.addr(), ALPN).await.expect("unlisted TLS handshake");
+        assert_closed(&session.closed().await, UNAUTHORIZED_CODE);
+        assert!(accepted.try_recv().is_err());
+        let allowed = device.connect(machine.addr(), ALPN).await.expect("listed TLS handshake");
+        assert_eq!(accepted.recv().await.expect("accepted listed peer").peer(), peer);
+
+        let invalid = (0..=u8::MAX)
+            .map(|byte| [byte; 32])
+            .find(|bytes| PeerId::from_bytes(*bytes).is_err())
+            .expect("invalid key bytes");
+        let unvalidated = PeerId::from(DeviceId(invalid));
+        assert_eq!(DeviceId::from(unvalidated), DeviceId(invalid));
+        assert!(matches!(
+            device.connect(unvalidated, ALPN).await,
+            Err(TunnelError::InvalidPeerKey(_))
+        ));
+
+        drop(allowed);
+        outsider.close().await;
+        device.close().await;
+        machine.close().await;
+        task.await.expect("router stopped");
+        relay.server.shutdown().await.expect("relay stopped");
+    })
+    .await
+    .expect("roster admission within deadline");
 }

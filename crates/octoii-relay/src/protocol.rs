@@ -164,7 +164,7 @@ pub(crate) fn admission_token<'a>(authorization: impl IntoIterator<Item = &'a st
                 .find(|(name, _)| name == "token")
                 .map(|(_, token)| token.into_owned())
         })
-        .filter(|token| token.len() == TOKEN_LEN)
+        .filter(|token| token.len() <= FRAME_BYTES_MAX)
 }
 
 #[cfg(any(feature = "native", target_arch = "wasm32"))]

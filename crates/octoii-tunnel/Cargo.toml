@@ -13,9 +13,12 @@ publish.workspace = true
 workspace = true
 
 [features]
+e2ee = ["dep:ed25519-dalek", "dep:octoii-e2ee"]
 h3-transport = []
 
 [dependencies]
+ed25519-dalek = { version = "2.2.0", default-features = false, optional = true }
+octoii-e2ee = { workspace = true, optional = true }
 bytes = "1.12.1"
 futures-util = "0.3.34"
 net = { package = "octoii-net", version = "=1.5.0", default-features = false, features = ["tls-ring", "unstable-custom-transports"] }

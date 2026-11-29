@@ -174,3 +174,75 @@ async fn native_relay_admits_query_tokens_displaces_and_shuts_down() {
     .await
     .expect("relay lifecycle");
 }
+
+#[cfg(feature = "e2ee")]
+#[tokio::test]
+async fn signed_request_admission_binds_peer_home_and_nonce() {
+    use std::sync::Arc;
+
+    use ed25519_dalek::SigningKey;
+    use octoii_e2ee::{DeviceId, DeviceRoster, Permission, PersonalVerifier, RosterDevice, ScopeId, ScopeKeyMode, SignedRequest};
+    use octoii_relay::e2ee::{RELAY_ADMISSION_ACTION, SignedRequestAdmission, encode_admission_token, relay_admission_digest};
+
+    timeout(Duration::from_secs(10), async {
+        let key = SecretKey::generate();
+        let scope = ScopeId([1; 16]);
+        let writer = DeviceId(*key.public().as_bytes());
+        let authority = SigningKey::from_bytes(&[42; 32]);
+        let mut roster = DeviceRoster::new(scope, 0, 3, ScopeKeyMode::Derived);
+        roster.devices.insert(
+            writer,
+            RosterDevice {
+                agreement_key: [0; 32],
+                permissions: [Permission::Read].into(),
+            },
+        );
+        roster.sign(&authority).expect("sign roster");
+        let mut verifier = PersonalVerifier::new(authority.verifying_key());
+        let auth_ref = verifier.install_roster(roster).expect("install trusted roster");
+        let relay = Relay::start(Config {
+            admission: AdmissionPolicy::Custom(Arc::new(SignedRequestAdmission::new(verifier, scope, Permission::Read, 30_000, 32))),
+            ..Config::default()
+        })
+        .await;
+        let home = relay.url.host_str().expect("relay host");
+        let now_ms = (expiration() - 60) * 1000;
+        let mut request = SignedRequest {
+            version: SignedRequest::VERSION,
+            scope_id: scope,
+            key_epoch: 3,
+            auth_ref: Some(auth_ref),
+            action: RELAY_ADMISSION_ACTION,
+            timestamp_ms: now_ms - 60_000,
+            nonce: [4; 16],
+            payload_digest: relay_admission_digest(home),
+            writer,
+            signature: [0; 64],
+        };
+        let signer = SigningKey::from_bytes(&key.to_bytes());
+        let denied = protocol::denied("the peer is not admitted");
+        request.sign(&signer).expect("sign expired request");
+        let expired = encode_admission_token(&request).expect("expired credential");
+        assert_eq!(prove(&relay, &key, Some(&expired), None).await.1, denied);
+        request.timestamp_ms = now_ms;
+        request.sign(&signer).expect("sign request");
+        let token = encode_admission_token(&request).expect("credential");
+        let mut forged = request.clone();
+        forged.signature[0] ^= 1;
+        let forged_token = encode_admission_token(&forged).expect("forged credential");
+        assert_eq!(prove(&relay, &key, Some(&forged_token), None).await.1, denied);
+        assert_eq!(prove(&relay, &key, Some(&token), Some("wrong.example")).await.1, denied);
+        assert_eq!(prove(&relay, &SecretKey::generate(), Some(&token), None).await.1, denied);
+
+        let ((_, first), (_, second)) = tokio::join!(prove(&relay, &key, Some(&token), None), prove(&relay, &key, Some(&token), None));
+        let confirmed = protocol::confirmed();
+        assert!((first == confirmed && second == denied) || (second == confirmed && first == denied));
+        request.nonce = [5; 16];
+        request.sign(&signer).expect("sign fresh request");
+        let fresh = encode_admission_token(&request).expect("fresh credential");
+        assert_eq!(prove(&relay, &key, Some(&fresh), None).await.1, confirmed);
+        relay.stop().await;
+    })
+    .await
+    .expect("signed request admission within deadline");
+}

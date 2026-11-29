@@ -1,6 +1,8 @@
 //! Key-addressed QUIC sessions over direct, relay, and ICE paths.
 
 mod auth;
+#[cfg(feature = "e2ee")]
+mod e2ee;
 pub mod framing;
 mod ice;
 mod identity;
@@ -12,6 +14,8 @@ mod spi;
 mod tunnel;
 
 pub use auth::{AdmissionPolicy, AllowAll, AllowSet, AuthDecision, REVOKED_CODE, UNAUTHORIZED_CODE};
+#[cfg(feature = "e2ee")]
+pub use e2ee::E2eeAuthorizer;
 pub use framing::{Frame, FrameError, FramedStream};
 pub use ice::ICE_ALPN;
 pub use identity::{KeyError, Keypair, PeerAddr, PeerId, RelayEndpoint};
