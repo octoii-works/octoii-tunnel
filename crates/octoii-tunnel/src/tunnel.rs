@@ -12,7 +12,9 @@ use rustls_pki_types::CertificateDer;
 use crate::ice::{Ice, Negotiation, SIGNAL_CLOSED, Side};
 use crate::router::validate_alpn;
 use crate::session::selected_path;
+use crate::spi::Scheduler;
 use crate::{AuthDecision, ICE_ALPN, Keypair, Path, PeerAddr, PeerId, REVOKED_CODE, RelayEndpoint, Router, Session, UNAUTHORIZED_CODE};
+use crate::{MultipathPolicy, PacketIo, PathScheduler, RelayDirectory, RelayRouter, TrafficMeter, TrafficTotals, TransportTuning};
 
 /// The default STUN server for ICE candidate discovery.
 pub const STUN_SERVER: &str = "stun.cloudflare.com:3478";
@@ -27,6 +29,8 @@ pub struct Tunnel(Arc<Bound>);
 struct Bound {
     endpoint: Endpoint,
     ice: Option<Ice>,
+    relay_router: Option<Arc<dyn RelayRouter>>,
+    traffic_meter: Option<Arc<dyn TrafficMeter>>,
     peers: Mutex<Peers>,
     serving: tokio::sync::Mutex<()>,
 }
@@ -48,6 +52,8 @@ enum SessionKind {
 /// An error binding the endpoint or dialing a peer.
 #[derive(Debug, thiserror::Error)]
 pub enum TunnelError {
+    #[error("could not discover home relays: {0}")]
+    RelayDiscovery(#[source] std::io::Error),
     #[error("could not bind the endpoint: {0}")]
     Bind(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error("could not connect to the peer: {0}")]
@@ -62,7 +68,12 @@ pub enum TunnelError {
 #[derive(Debug)]
 pub struct Builder {
     key: Keypair,
-    relays: Vec<RelayEndpoint>,
+    relays: RelaySource,
+    relay_router: Option<Arc<dyn RelayRouter>>,
+    path_scheduler: Arc<dyn net::endpoint::transports::PathSelector>,
+    packet_io: Vec<Arc<dyn PacketIo>>,
+    transport_tuning: Option<TransportTuning>,
+    traffic_meter: Option<Arc<dyn TrafficMeter>>,
     trust: Option<Vec<CertificateDer<'static>>>,
     #[cfg(not(target_family = "wasm"))]
     direct: bool,
@@ -70,11 +81,59 @@ pub struct Builder {
     alpns: Vec<Vec<u8>>,
 }
 
+#[derive(Debug)]
+enum RelaySource {
+    Static(Vec<RelayEndpoint>),
+    Directory(Box<dyn RelayDirectory>),
+}
+
 impl Builder {
     /// Configures the endpoint's home relays and their local admission credentials.
     #[must_use]
     pub fn relays(mut self, relays: Vec<RelayEndpoint>) -> Self {
-        self.relays = relays;
+        self.relays = RelaySource::Static(relays);
+        self
+    }
+
+    /// Discovers home relays and their local credentials at bind time.
+    #[must_use]
+    pub fn relay_directory(mut self, directory: impl RelayDirectory) -> Self {
+        self.relays = RelaySource::Directory(Box::new(directory));
+        self
+    }
+
+    /// Configures per-peer relay routing for outgoing sessions.
+    #[must_use]
+    pub fn relay_router(mut self, router: impl RelayRouter) -> Self {
+        self.relay_router = Some(Arc::new(router));
+        self
+    }
+
+    /// Sets the policy for selecting an open path on a live connection.
+    #[must_use]
+    pub fn path_scheduler(mut self, scheduler: impl PathScheduler) -> Self {
+        self.path_scheduler = Arc::new(Scheduler(scheduler));
+        self
+    }
+
+    /// Registers a custom transport for encrypted QUIC packets.
+    #[must_use]
+    pub fn packet_io(mut self, packet_io: impl PacketIo) -> Self {
+        self.packet_io.push(Arc::new(packet_io));
+        self
+    }
+
+    /// Sets the endpoint's QUIC transport and congestion configuration.
+    #[must_use]
+    pub fn transport_tuning(mut self, tuning: TransportTuning) -> Self {
+        self.transport_tuning = Some(tuning);
+        self
+    }
+
+    /// Enables final per-session traffic accounting.
+    #[must_use]
+    pub fn traffic_meter(mut self, meter: impl TrafficMeter) -> Self {
+        self.traffic_meter = Some(Arc::new(meter));
         self
     }
 
@@ -128,16 +187,29 @@ impl Builder {
         for alpn in &self.alpns {
             validate_alpn(alpn)?;
         }
-        let relay_mode = if self.relays.is_empty() {
+        let key = self.key.to_iroh();
+        let local = PeerId::from_iroh(key.public());
+        let relays = match self.relays {
+            RelaySource::Static(relays) => relays,
+            RelaySource::Directory(directory) => directory.discover(local).await.map_err(TunnelError::RelayDiscovery)?,
+        };
+        let relay_mode = if relays.is_empty() {
             RelayMode::Disabled
         } else {
-            RelayMode::Custom(self.relays.into_iter().map(RelayEndpoint::into_config).collect())
+            RelayMode::Custom(relays.into_iter().map(RelayEndpoint::into_config).collect())
         };
-        let ice = self.stun.map(|stun| Ice::start(self.key.peer_id(), &stun));
+        let ice = self.stun.map(|stun| Ice::start(local, &stun));
         let mut builder = Endpoint::builder(presets::Minimal)
-            .secret_key(self.key.0)
+            .secret_key(key)
             .alpns(with_ice_alpn(self.alpns, ice.as_ref()))
-            .relay_mode(relay_mode);
+            .relay_mode(relay_mode)
+            .path_selector(self.path_scheduler);
+        if let Some(tuning) = self.transport_tuning {
+            builder = builder.transport_config(tuning);
+        }
+        for packet_io in self.packet_io {
+            builder = builder.add_custom_transport(packet_io);
+        }
         if let Some(roots) = self.trust {
             builder = builder.ca_tls_config(CaTlsConfig::custom_roots(roots));
         }
@@ -152,6 +224,8 @@ impl Builder {
         Ok(Tunnel(Arc::new(Bound {
             endpoint,
             ice,
+            relay_router: self.relay_router,
+            traffic_meter: self.traffic_meter,
             peers: Mutex::default(),
             serving: tokio::sync::Mutex::new(()),
         })))
@@ -163,7 +237,12 @@ impl Tunnel {
     pub fn builder(key: Keypair) -> Builder {
         Builder {
             key,
-            relays: Vec::new(),
+            relays: RelaySource::Static(Vec::new()),
+            relay_router: None,
+            path_scheduler: Arc::new(Scheduler(MultipathPolicy)),
+            packet_io: Vec::new(),
+            transport_tuning: None,
+            traffic_meter: None,
             trust: None,
             #[cfg(not(target_family = "wasm"))]
             direct: true,
@@ -200,7 +279,11 @@ impl Tunnel {
     /// Returns an error if the ALPN is invalid or the peer cannot be reached.
     pub async fn connect(&self, addr: impl Into<PeerAddr>, alpn: &[u8]) -> Result<Session, TunnelError> {
         validate_alpn(alpn)?;
-        let addr = addr.into().to_iroh();
+        let mut addr = addr.into();
+        if let Some(router) = &self.0.relay_router {
+            router.route(addr.peer, &mut addr.relays);
+        }
+        let addr = addr.to_iroh();
         let connection = self
             .0
             .endpoint
@@ -263,7 +346,9 @@ impl Tunnel {
         let negotiation = {
             let peer = session.peer();
             let mut peers = self.0.peers();
-            if let AuthDecision::Deny(reason) = router.authorizer.authorize(peer, session.alpn()) {
+            if let Some(policy) = &router.admission_policy
+                && let AuthDecision::Deny(reason) = policy.authorize(peer, session.alpn())
+            {
                 session.close(UNAUTHORIZED_CODE, reason.as_bytes());
                 return;
             }
@@ -339,10 +424,24 @@ impl Bound {
         );
         let bound = Arc::downgrade(self);
         let closed = handle.closed();
+        let accounting = self
+            .traffic_meter
+            .as_ref()
+            .map(|meter| (Arc::clone(meter), session.alpn().to_vec()));
         n0_future::task::spawn(async move {
             let closed = closed.await;
             if let Some(bound) = bound.upgrade() {
                 bound.remove(peer, id, closed.as_ref());
+            }
+            if let (Some((meter, alpn)), Some(closed)) = (accounting, closed) {
+                meter.record(
+                    peer,
+                    &alpn,
+                    TrafficTotals {
+                        sent_bytes: closed.stats.udp_tx.bytes,
+                        received_bytes: closed.stats.udp_rx.bytes,
+                    },
+                );
             }
             drop(handle);
         });

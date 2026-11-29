@@ -1,5 +1,6 @@
 //! Measures the time to connect and exchange framed messages through a local relay.
 
+use bytes::Bytes;
 use std::net::Ipv4Addr;
 use std::time::Instant;
 
@@ -17,7 +18,7 @@ impl ProtocolHandler for Echo {
             let Ok((send, recv)) = session.accept_bi().await else { return };
             let mut stream = FramedStream::new(send, recv);
             while let Ok(Some(frame)) = stream.recv().await {
-                if stream.send(&frame).await.is_err() {
+                if stream.send(frame).await.is_err() {
                     return;
                 }
             }
@@ -56,8 +57,8 @@ async fn main() {
     let mut stream = FramedStream::new(send, recv);
     for message in [b"first", b"again"] {
         let started = Instant::now();
-        stream.send(message).await.expect("send");
-        assert_eq!(stream.recv().await.expect("receive").expect("echo"), &message[..]);
+        stream.send(Bytes::from_static(message)).await.expect("send");
+        assert_eq!(stream.recv().await.expect("receive").expect("echo").into_bytes(), &message[..]);
         println!("framed round trip {:?}", started.elapsed());
     }
 

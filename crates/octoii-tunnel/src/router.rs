@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
 
-use crate::{AllowAll, Authorizer, ICE_ALPN, Session, TunnelError};
+use crate::{AdmissionPolicy, ICE_ALPN, Session, TunnelError};
 
 /// Runs an application protocol on an authenticated incoming session.
 pub trait ProtocolHandler: Send + Sync + 'static {
@@ -16,7 +16,7 @@ pub trait ProtocolHandler: Send + Sync + 'static {
 /// The protocols and connection policy served by a tunnel.
 #[derive(Clone)]
 pub struct Router {
-    pub(crate) authorizer: Arc<dyn Authorizer>,
+    pub(crate) admission_policy: Option<Arc<dyn AdmissionPolicy>>,
     pub(crate) routes: BTreeMap<Vec<u8>, Arc<dyn ProtocolHandler>>,
 }
 
@@ -30,7 +30,7 @@ impl Router {
     #[must_use]
     pub fn builder() -> RouterBuilder {
         RouterBuilder(Self {
-            authorizer: Arc::new(AllowAll),
+            admission_policy: None,
             routes: BTreeMap::new(),
         })
     }
@@ -40,14 +40,14 @@ impl Router {
     }
 }
 
-/// Registers ALPN handlers and a connection authorizer.
+/// Registers ALPN handlers and an admission policy.
 #[derive(Debug)]
 pub struct RouterBuilder(Router);
 
 impl RouterBuilder {
     #[must_use]
-    pub fn authorizer(mut self, authorizer: impl Authorizer) -> Self {
-        self.0.authorizer = Arc::new(authorizer);
+    pub fn admission_policy(mut self, admission_policy: impl AdmissionPolicy) -> Self {
+        self.0.admission_policy = Some(Arc::new(admission_policy));
         self
     }
 

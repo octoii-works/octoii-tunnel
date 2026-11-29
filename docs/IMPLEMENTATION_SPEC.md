@@ -49,14 +49,14 @@ octoii-tunnel/
 
 ### 1.2 Authorization & Session Lifecycle (`auth.rs`, `router.rs`, `session.rs`, `tunnel.rs`)
 - `AuthDecision`: `Allow | Deny(String)`.
-- `Authorizer: Send + Sync + 'static`:
+- `AdmissionPolicy: Send + Sync + 'static`:
   - `fn authorize(&self, peer: PeerId, alpn: &[u8]) -> AuthDecision;` (sync fast-path; zero allocation on allow).
   - Built-in implementations: `AllowAll`, `AllowSet` (thread-safe dynamic allowlist with `insert`/`remove`/`replace`).
 - `ProtocolHandler: Send + Sync + 'static`:
   - `fn handle(&self, session: Session) -> BoxFuture<'static, ()>;`
 - `Router` & `RouterBuilder`:
   - `Router::builder().authorizer(auth).route(alpn, handler).build()`
-  - Automatically registers the internal ICE signaling ALPN (`ICE_ALPN = b"octoii-tunnel/ice/v1"`) when ICE is enabled, gated by the **same `Authorizer`** (so unauthenticated peers cannot trigger ICE offers or exhaust WebRTC state!).
+  - Automatically registers the internal ICE signaling ALPN (`ICE_ALPN = b"octoii-tunnel/ice/v1"`) when ICE is enabled, gated by the **same `AdmissionPolicy`** (so unauthenticated peers cannot trigger ICE offers or exhaust WebRTC state!).
   - `Tunnel::serve(&self, router: Router)` runs accept loop until `Tunnel::close()`, spawning accepted sessions and tracking live sessions in an internal peer table (`Arc<Mutex<HashMap<PeerId, Vec<WeakSession>>>>`).
   - `Tunnel::disconnect(&self, peer: PeerId)` immediately closes all active outbound & inbound sessions for `peer` with an explicit application close code (`REVOKED_CODE`) AND instructs the ICE actor to drop `peer`'s WebRTC state.
   - `Tunnel::connected_peers(&self) -> Vec<(PeerId, Option<Path>)>`.
@@ -157,7 +157,7 @@ octoii-tunnel/
 
 1. **`cargo test --workspace`** — 100% green, covering:
    - Core multi-ALPN `Router`: one `Tunnel` simultaneously serving custom binary ALPN (`FramedStream`), `octoii-tunnel-h3` (`h3`), `octoii-tunnel-tcp` (`tcp/v1`), and internal `octoii-tunnel/ice/v1`!
-   - `Authorizer` & instant revocation: unauthorized `PeerId` rejected before handler runs; authorized peer connects, streams data, then `tunnel.disconnect(peer_id)` immediately terminates active streams & drops ICE state!
+   - `AdmissionPolicy` & instant revocation: unauthorized `PeerId` rejected before handler runs; authorized peer connects, streams data, then `tunnel.disconnect(peer_id)` immediately terminates active streams & drops ICE state!
    - Native QUIC ICE multipath upgrade (`without_direct_paths()`): session starts on `Via::Relay`, negotiates ICE over `octoii-tunnel/ice/v1` (with ZERO HTTP/3!), upgrades to `Via::Ice`, and `watch_path()` observes the transition!
    - `octoii-tunnel-h3`: HTTP/3 GET/POST streaming bodies + RFC 9220 WebSocket echo + `Remote(PeerId)` verification.
    - `octoii-tunnel-tcp`: local loopback port forwarder → QUIC bidi stream → allowlisted TCP echo server (including concurrent connections & half-close), AND strict rejection of unlisted service names!

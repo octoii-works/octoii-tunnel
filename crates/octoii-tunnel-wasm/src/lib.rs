@@ -30,6 +30,7 @@ impl From<TunnelPath> for Path {
             Via::Direct => "direct",
             Via::Relay => "relay",
             Via::Ice => "ice",
+            Via::Custom(_) => "custom",
         };
         Self {
             via: via.to_owned(),

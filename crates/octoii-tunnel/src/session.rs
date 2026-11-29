@@ -11,7 +11,7 @@ use net::endpoint::{Connection, ConnectionError, VarInt};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::watch;
 
-use crate::PeerId;
+use crate::{PathMetrics, PeerId};
 
 /// A session's selected path and its current round-trip estimate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,6 +26,32 @@ pub enum Via {
     Direct,
     Ice,
     Relay,
+    /// A registered packet transport, identified by its custom address type.
+    Custom(u64),
+}
+
+impl Via {
+    pub(crate) fn from_transport(addr: &net::TransportAddr) -> Self {
+        match addr {
+            net::TransportAddr::Ip(_) => Self::Direct,
+            net::TransportAddr::Relay(_) => Self::Relay,
+            net::TransportAddr::Custom(addr) => Self::from_custom(addr.id()),
+            _ => unreachable!("unknown backend transport"),
+        }
+    }
+
+    pub(crate) fn from_custom(id: u64) -> Self {
+        if id == crate::ice::TRANSPORT { Self::Ice } else { Self::Custom(id) }
+    }
+}
+
+/// Local QUIC send scheduling priority. Higher priorities go first when streams can send.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum StreamPriority {
+    Urgent,
+    #[default]
+    Interactive,
+    Bulk,
 }
 
 type Source = Box<dyn std::error::Error + Send + Sync>;
@@ -89,6 +115,33 @@ impl Session {
         selected_path(&self.connection)
     }
 
+    /// Takes a metrics snapshot of the open paths.
+    #[must_use]
+    pub fn path_metrics(&self) -> Vec<PathMetrics> {
+        self.connection
+            .paths()
+            .iter()
+            .map(|path| {
+                let remote = path.remote_addr();
+                let remote_socket = match remote {
+                    net::TransportAddr::Ip(addr) => Some(*addr),
+                    _ => None,
+                };
+                let local_ip = match path.local_addr() {
+                    net::endpoint::LocalTransportAddr::Ip(ip) => *ip,
+                    _ => None,
+                };
+                PathMetrics::from_stats(
+                    Via::from_transport(remote),
+                    path.is_selected(),
+                    local_ip,
+                    remote_socket,
+                    &path.stats(),
+                )
+            })
+            .collect()
+    }
+
     /// Subscribes to the selected path and its RTT. Path changes are event-driven and RTT is sampled periodically.
     #[must_use]
     pub fn watch_path(&self) -> watch::Receiver<Option<Path>> {
@@ -102,6 +155,16 @@ impl Session {
     pub async fn open_bi(&self) -> Result<(SendStream, RecvStream), SessionError> {
         let (send, recv) = self.connection.open_bi().await.map_err(SessionError::connection)?;
         Ok((SendStream(send), RecvStream(recv)))
+    }
+
+    /// Opens a bidirectional stream and prioritizes its local send half.
+    ///
+    /// # Errors
+    /// Returns an error if the stream cannot be opened or configured.
+    pub async fn open_bi_with_priority(&self, priority: StreamPriority) -> Result<(SendStream, RecvStream), SessionError> {
+        let (send, recv) = self.open_bi().await?;
+        send.set_priority(priority)?;
+        Ok((send, recv))
     }
 
     /// Accepts the next incoming bidirectional stream.
@@ -119,6 +182,16 @@ impl Session {
     /// Returns an error if the session is closed.
     pub async fn open_uni(&self) -> Result<SendStream, SessionError> {
         self.connection.open_uni().await.map(SendStream).map_err(SessionError::connection)
+    }
+
+    /// Opens a unidirectional stream with the given send priority.
+    ///
+    /// # Errors
+    /// Returns an error if the stream cannot be opened or configured.
+    pub async fn open_uni_with_priority(&self, priority: StreamPriority) -> Result<SendStream, SessionError> {
+        let send = self.open_uni().await?;
+        send.set_priority(priority)?;
+        Ok(send)
     }
 
     /// Accepts the next incoming unidirectional stream.
@@ -172,13 +245,7 @@ pub(crate) fn selected_path(connection: &Connection) -> Option<Path> {
     }
     let paths = connection.paths();
     let selected = paths.iter().find(net::endpoint::Path::is_selected)?;
-    let via = if selected.is_ip() {
-        Via::Direct
-    } else if selected.is_relay() {
-        Via::Relay
-    } else {
-        Via::Ice
-    };
+    let via = Via::from_transport(selected.remote_addr());
     Some(Path { via, rtt: selected.rtt() })
 }
 
@@ -210,6 +277,24 @@ fn watch_selected_path(connection: &Connection) -> watch::Receiver<Option<Path>>
 pub struct SendStream(net::endpoint::SendStream);
 
 impl SendStream {
+    /// Sets local send priority. Set it before writing to prioritize the first bytes.
+    /// Priority shares the connection's flow-control and congestion budgets.
+    ///
+    /// # Errors
+    /// Returns an error if the send stream is closed.
+    pub fn set_priority(&self, priority: StreamPriority) -> Result<(), SessionError> {
+        let priority = match priority {
+            StreamPriority::Urgent => 1,
+            StreamPriority::Interactive => 0,
+            StreamPriority::Bulk => -1,
+        };
+        self.0.set_priority(priority).map_err(SessionError::stream)
+    }
+
+    pub(crate) async fn write_chunks(&mut self, chunks: &mut [Bytes]) -> Result<(), SessionError> {
+        self.0.write_all_chunks(chunks).await.map_err(SessionError::stream)
+    }
+
     /// Sends the entire byte slice.
     ///
     /// # Errors

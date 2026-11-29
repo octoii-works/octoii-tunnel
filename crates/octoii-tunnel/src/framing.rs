@@ -1,11 +1,12 @@
 //! Bounded length-prefixed binary messages over a bidirectional stream.
 
-use bytes::{Buf as _, Bytes, BytesMut};
+use bytes::{Bytes, BytesMut};
 
 use crate::{RecvStream, SendStream, SessionError};
 
 pub const DEFAULT_MAX_FRAME_LEN: usize = 1024 * 1024;
 pub const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
+pub const MAX_FRAME_CHUNKS: usize = 32 * 1024;
 const PREFIX_LEN: usize = size_of::<u32>();
 const ABORTED_FRAME: u32 = 0x6f63_0004;
 
@@ -16,10 +17,82 @@ pub enum FrameError {
     Limit(usize),
     #[error("frame length {len} exceeds the limit {limit}")]
     TooLarge { len: usize, limit: usize },
+    #[error("received frame exceeds the fragment limit of {MAX_FRAME_CHUNKS}")]
+    TooFragmented,
     #[error("stream ended in the middle of a frame")]
     Truncated,
     #[error(transparent)]
     Stream(#[from] SessionError),
+}
+
+/// An owned frame whose payload may span multiple QUIC receive buffers.
+#[derive(Debug, Default, Clone)]
+pub struct Frame {
+    first: Bytes,
+    rest: Vec<Bytes>,
+    len: usize,
+}
+
+impl Frame {
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Borrows the payload fragments in wire order without copying.
+    pub fn chunks(&self) -> impl Iterator<Item = &Bytes> {
+        std::iter::once(&self.first).filter(|chunk| !chunk.is_empty()).chain(&self.rest)
+    }
+
+    /// Returns contiguous bytes, copying only when the payload spans multiple buffers.
+    #[must_use]
+    pub fn into_bytes(self) -> Bytes {
+        if self.rest.is_empty() {
+            return self.first;
+        }
+        let mut bytes = BytesMut::with_capacity(self.len);
+        for chunk in self.chunks() {
+            bytes.extend_from_slice(chunk);
+        }
+        bytes.freeze()
+    }
+
+    fn push(&mut self, chunk: Bytes) {
+        if chunk.is_empty() {
+            return;
+        }
+        self.len += chunk.len();
+        if self.first.is_empty() {
+            self.first = chunk;
+        } else {
+            self.rest.push(chunk);
+        }
+    }
+}
+
+impl From<Bytes> for Frame {
+    fn from(first: Bytes) -> Self {
+        Self {
+            len: first.len(),
+            first,
+            rest: Vec::new(),
+        }
+    }
+}
+
+impl FromIterator<Bytes> for Frame {
+    fn from_iter<T: IntoIterator<Item = Bytes>>(iter: T) -> Self {
+        let mut frame = Self::default();
+        for chunk in iter {
+            frame.push(chunk);
+        }
+        frame
+    }
 }
 
 /// Binary messages with a four-byte big-endian length and a bounded payload.
@@ -27,7 +100,9 @@ pub enum FrameError {
 pub struct FramedStream {
     send: SendStream,
     recv: RecvStream,
-    buffered: BytesMut,
+    prefix: [u8; PREFIX_LEN],
+    prefix_read: usize,
+    payload: Frame,
     limit: usize,
 }
 
@@ -37,7 +112,9 @@ impl FramedStream {
         Self {
             send,
             recv,
-            buffered: BytesMut::new(),
+            prefix: [0; PREFIX_LEN],
+            prefix_read: 0,
+            payload: Frame::default(),
             limit: DEFAULT_MAX_FRAME_LEN,
         }
     }
@@ -60,14 +137,18 @@ impl FramedStream {
     ///
     /// # Errors
     /// Returns an error if the payload exceeds the limit or the stream cannot be written.
-    pub async fn send(&mut self, frame: &[u8]) -> Result<(), FrameError> {
+    pub async fn send(&mut self, frame: impl Into<Frame>) -> Result<(), FrameError> {
+        let mut frame = frame.into();
         let prefix = self.check_length(frame.len())?.to_be_bytes();
         let mut write = FrameWrite {
             stream: &mut self.send,
             complete: false,
         };
-        write.stream.write_all(&prefix).await?;
-        write.stream.write_all(frame).await?;
+        write
+            .stream
+            .write_chunks(&mut [Bytes::copy_from_slice(&prefix), frame.first])
+            .await?;
+        write.stream.write_chunks(&mut frame.rest).await?;
         write.complete = true;
         Ok(())
     }
@@ -75,22 +156,36 @@ impl FramedStream {
     /// Receives one frame or None at a frame boundary followed by FIN. Safe to cancel and resume.
     ///
     /// # Errors
-    /// Returns an error if the frame exceeds the limit, is truncated, or the stream cannot be read.
-    pub async fn recv(&mut self) -> Result<Option<Bytes>, FrameError> {
-        if !self.read_until(PREFIX_LEN).await? {
-            return if self.buffered.is_empty() {
-                Ok(None)
-            } else {
-                Err(FrameError::Truncated)
+    /// Returns an error if the frame exceeds the payload or fragment limit, is truncated, or cannot be read.
+    pub async fn recv(&mut self) -> Result<Option<Frame>, FrameError> {
+        while self.prefix_read < PREFIX_LEN {
+            let Some(chunk) = self.recv.read_chunk(PREFIX_LEN - self.prefix_read).await? else {
+                return if self.prefix_read == 0 {
+                    Ok(None)
+                } else {
+                    Err(FrameError::Truncated)
+                };
             };
+            let end = self.prefix_read + chunk.len();
+            self.prefix[self.prefix_read..end].copy_from_slice(&chunk);
+            self.prefix_read = end;
         }
-        let len = (&self.buffered[..PREFIX_LEN]).get_u32() as usize;
+
+        let len = u32::from_be_bytes(self.prefix) as usize;
         self.check_length(len)?;
-        if !self.read_until(PREFIX_LEN + len).await? {
-            return Err(FrameError::Truncated);
+        while self.payload.len() < len {
+            let Some(chunk) = self.recv.read_chunk(len - self.payload.len()).await? else {
+                return Err(FrameError::Truncated);
+            };
+            if self.payload.rest.len() == MAX_FRAME_CHUNKS - 1 {
+                self.payload = Frame::default();
+                let _ = self.recv.stop(ABORTED_FRAME);
+                return Err(FrameError::TooFragmented);
+            }
+            self.payload.push(chunk);
         }
-        self.buffered.advance(PREFIX_LEN);
-        Ok(Some(self.buffered.split_to(len).freeze()))
+        self.prefix_read = 0;
+        Ok(Some(std::mem::take(&mut self.payload)))
     }
 
     /// Finishes sending frames while leaving the receiving half open.
@@ -106,16 +201,6 @@ impl FramedStream {
             .ok()
             .filter(|_| len <= self.limit)
             .ok_or(FrameError::TooLarge { len, limit: self.limit })
-    }
-
-    async fn read_until(&mut self, len: usize) -> Result<bool, SessionError> {
-        while self.buffered.len() < len {
-            let Some(chunk) = self.recv.read_chunk(len - self.buffered.len()).await? else {
-                return Ok(false);
-            };
-            self.buffered.extend_from_slice(&chunk);
-        }
-        Ok(true)
     }
 }
 

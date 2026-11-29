@@ -7,7 +7,9 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use super::{Described, Ice, Order};
-use crate::{FramedStream, PeerId, Session};
+use bytes::Bytes;
+
+use crate::{Frame, FramedStream, PeerId, Session, StreamPriority};
 
 const SIGNAL_LIMIT: usize = 64 * 1024;
 const SETUP_TIMEOUT: Duration = Duration::from_secs(15);
@@ -129,8 +131,12 @@ impl Negotiation {
         let peer = self.peer;
         let (reply, described) = oneshot::channel();
         let (send, recv) = match self.side {
-            Side::Offer => session.open_bi().await.ok()?,
-            Side::Answer => session.accept_bi().await.ok()?,
+            Side::Offer => session.open_bi_with_priority(StreamPriority::Urgent).await.ok()?,
+            Side::Answer => {
+                let (send, recv) = session.accept_bi().await.ok()?;
+                send.set_priority(StreamPriority::Urgent).ok()?;
+                (send, recv)
+            }
         };
         let mut stream = FramedStream::with_max_frame_len(send, recv, SIGNAL_LIMIT).ok()?;
         let candidates = match self.side {
@@ -197,14 +203,12 @@ impl IceSignal {
             Self::Answer(text) => (2, text),
             Self::Candidate(text) => (3, text),
         };
-        let mut frame = Vec::with_capacity(1 + text.len());
-        frame.push(kind);
-        frame.extend_from_slice(text.as_bytes());
-        stream.send(&frame).await.ok()
+        let frame: Frame = [Bytes::copy_from_slice(&[kind]), Bytes::from(text)].into_iter().collect();
+        stream.send(frame).await.ok()
     }
 
     async fn recv(stream: &mut FramedStream) -> Option<Self> {
-        let frame = stream.recv().await.ok()??;
+        let frame = stream.recv().await.ok()??.into_bytes();
         let (kind, text) = frame.split_first()?;
         let text = str::from_utf8(text).ok()?.to_owned();
         match kind {

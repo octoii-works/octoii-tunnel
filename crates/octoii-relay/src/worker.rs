@@ -83,7 +83,7 @@ impl Home {
     }
 
     /// Takes the client of `socket`'s answer to its challenge: its key proved, and any socket it had before closed.
-    fn prove(&self, socket: &WebSocket, pending: Pending, frame: &[u8]) -> Result<()> {
+    fn prove(&self, socket: &WebSocket, pending: &Pending, frame: &[u8]) -> Result<()> {
         let policy = self.policy()?;
         let now = Date::now().as_millis() / 1000;
         let key = match pending
@@ -210,7 +210,7 @@ impl DurableObject for Home {
             return socket.close(Some(1008), Some("invalid connection attachment"));
         };
         match standing {
-            Some(Standing::Challenged(pending)) => self.prove(&socket, pending, &frame),
+            Some(Standing::Challenged(pending)) => self.prove(&socket, &pending, &frame),
             Some(Standing::Proved(peer) | Standing::ProvedV2(peer)) => match PeerId::from_bytes(&peer) {
                 Ok(from) => self.carried(&socket, &from, &frame),
                 Err(_) => socket.close(Some(1011), Some("invalid attached peer")),

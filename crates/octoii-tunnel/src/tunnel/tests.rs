@@ -1,4 +1,5 @@
 use std::net::Ipv4Addr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -8,7 +9,7 @@ use tokio::sync::mpsc;
 use tokio::time::timeout;
 
 use super::*;
-use crate::{AllowSet, FrameError, FramedStream, ProtocolHandler, SessionError, Via};
+use crate::{AllowSet, FrameError, FramedStream, ProtocolHandler, SessionError, StreamPriority, Via};
 
 const ALPN: &[u8] = b"octoii-tunnel/test/frames";
 const DEADLINE: Duration = Duration::from_secs(15);
@@ -24,7 +25,7 @@ impl ProtocolHandler for Capture {
 
 fn router(allow: AllowSet) -> (Router, mpsc::UnboundedReceiver<Session>) {
     let (send, recv) = mpsc::unbounded_channel();
-    (Router::builder().authorizer(allow).route(ALPN, Capture(send)).build(), recv)
+    (Router::builder().admission_policy(allow).route(ALPN, Capture(send)).build(), recv)
 }
 
 fn start(tunnel: &Tunnel, router: Router) -> tokio::task::JoinHandle<()> {
@@ -62,19 +63,21 @@ impl Relay {
 }
 
 async fn echo_frame(client: &Session, server: &Session) {
-    let (send, recv) = client.open_bi().await.expect("open stream");
+    let (send, recv) = client.open_bi_with_priority(StreamPriority::Bulk).await.expect("open stream");
     let mut client_frames = FramedStream::new(send, recv);
     let data = Bytes::from(vec![9; 1024 * 1024]);
     tokio::join!(
         async {
-            client_frames.send(&data).await.expect("send frame");
-            assert_eq!(client_frames.recv().await.expect("receive frame"), Some(data.clone()));
+            client_frames.send(data.clone()).await.expect("send frame");
+            let echoed = client_frames.recv().await.expect("receive frame").expect("frame");
+            assert!(echoed.chunks().count() > 1);
+            assert_eq!(echoed.into_bytes(), data);
         },
         async {
             let (send, recv) = server.accept_bi().await.expect("accept stream");
             let mut server_frames = FramedStream::new(send, recv);
             let frame = server_frames.recv().await.expect("receive frame").expect("frame");
-            server_frames.send(&frame).await.expect("echo frame");
+            server_frames.send(frame).await.expect("echo frame");
         }
     );
 }
@@ -203,6 +206,30 @@ async fn authorization_runs_before_application_and_ice_handlers() {
     .expect("authorization within deadline");
 }
 
+#[derive(Debug, Clone)]
+struct TestRelayDirectory(RelayEndpoint);
+
+impl RelayDirectory for TestRelayDirectory {
+    fn discover(&self, _local: PeerId) -> BoxFuture<'_, std::io::Result<Vec<RelayEndpoint>>> {
+        Box::pin(async { Ok(vec![self.0.clone()]) })
+    }
+}
+
+impl RelayRouter for TestRelayDirectory {
+    fn route(&self, _peer: PeerId, relays: &mut Vec<RelayEndpoint>) {
+        relays.push(self.0.clone());
+    }
+}
+
+#[derive(Debug)]
+struct Meter(mpsc::UnboundedSender<(PeerId, Vec<u8>, TrafficTotals)>);
+
+impl TrafficMeter for Meter {
+    fn record(&self, peer: PeerId, alpn: &[u8], totals: TrafficTotals) {
+        self.0.send((peer, alpn.to_vec(), totals)).expect("meter receiver");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn stream_and_datagram_interfaces_preserve_bounds_and_fin() {
     timeout(DEADLINE, async {
@@ -215,15 +242,31 @@ async fn stream_and_datagram_interfaces_preserve_bounds_and_fin() {
             .bind()
             .await
             .expect("bind machine");
-        let device = relay.tunnel(device_key).without_ice().bind().await.expect("bind client");
+        let directory = TestRelayDirectory(relay.address.clone());
+        let (meter, mut accounting) = mpsc::unbounded_channel();
+        let device = relay
+            .tunnel(device_key)
+            .relay_directory(directory.clone())
+            .relay_router(directory)
+            .transport_tuning(TransportTuning::default())
+            .traffic_meter(Meter(meter))
+            .without_ice()
+            .bind()
+            .await
+            .expect("bind client");
         let task = start(&machine, router);
         machine.online().await;
-        let client = device.connect(machine.addr(), ALPN).await.expect("connect");
+        device.online().await;
+        assert_eq!(device.addr().relays[0].url, relay.address.url);
+        let client = device.connect(machine.peer_id(), ALPN).await.expect("connect using relay router");
         let server = accepted.recv().await.expect("accept connection");
         assert_eq!(client.alpn(), ALPN);
         assert_eq!(server.peer(), device.peer_id());
 
-        let mut outgoing = client.open_uni().await.expect("open unidirectional stream");
+        let mut outgoing = client
+            .open_uni_with_priority(StreamPriority::Urgent)
+            .await
+            .expect("open unidirectional stream");
         outgoing.write_chunk(Bytes::from_static(b"uni")).await.expect("write chunk");
         outgoing.finish().expect("FIN");
         let mut incoming = server.accept_uni().await.expect("accept unidirectional stream");
@@ -237,15 +280,45 @@ async fn stream_and_datagram_interfaces_preserve_bounds_and_fin() {
         let mut framed = FramedStream::with_max_frame_len(send, recv, 4).expect("bounded frames");
         assert!(matches!(framed.recv().await, Err(FrameError::TooLarge { len: 5, limit: 4 })));
         assert!(matches!(
-            framed.send(b"12345").await,
+            framed.send(Bytes::from_static(b"12345")).await,
             Err(FrameError::TooLarge { len: 5, limit: 4 })
         ));
 
+        assert!(client.path_metrics().iter().any(|path| path.via == Via::Relay));
         device.close().await;
+        let (peer, alpn, totals) = accounting.recv().await.expect("session totals");
+        assert_eq!(peer, machine.peer_id());
+        assert_eq!(alpn, ALPN);
+        assert!(totals.sent_bytes >= 3 && totals.received_bytes > 0);
+        assert!(accounting.try_recv().is_err());
         machine.close().await;
         task.await.expect("router closed");
         relay.server.shutdown().await.expect("relay closed");
     })
     .await
     .expect("streams and datagrams within deadline");
+}
+
+#[derive(Debug)]
+struct UnavailablePacketIo(Arc<AtomicBool>);
+
+impl PacketIo for UnavailablePacketIo {
+    fn bind(&self) -> std::io::Result<Box<dyn crate::backend::CustomEndpoint>> {
+        self.0.store(true, Ordering::Relaxed);
+        Err(std::io::Error::other("test packet I/O unavailable"))
+    }
+}
+
+#[tokio::test]
+async fn packet_io_bind_errors_reach_the_tunnel_builder() {
+    let called = Arc::new(AtomicBool::new(false));
+    let error = Tunnel::builder(Keypair::generate())
+        .without_direct_paths()
+        .without_ice()
+        .packet_io(UnavailablePacketIo(Arc::clone(&called)))
+        .bind()
+        .await
+        .expect_err("custom packet I/O failed");
+    assert!(matches!(error, TunnelError::Bind(_)));
+    assert!(called.load(Ordering::Relaxed));
 }

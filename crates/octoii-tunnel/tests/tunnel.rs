@@ -12,9 +12,12 @@ fn keypair_and_peer_id_round_trip_the_ed25519_bytes() {
 
     let bytes = Keypair::generate().to_bytes();
     let restored = Keypair::from_bytes(bytes);
+    assert_eq!(size_of::<Keypair>(), 32);
+    assert_eq!(&bytes, restored.as_bytes());
     assert_eq!(bytes, restored.to_bytes());
     let peer = restored.peer_id();
     assert_eq!(size_of::<PeerId>(), 32);
+    assert_eq!(peer.to_bytes(), *peer.as_bytes());
     assert_eq!(PeerId::from_bytes(*peer.as_bytes()).expect("valid peer"), peer);
     assert_eq!(peer.to_string().parse::<PeerId>().expect("hex peer"), peer);
     let upstream = net::PublicKey::from_bytes(peer.as_bytes()).expect("valid peer");

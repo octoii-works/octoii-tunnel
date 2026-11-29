@@ -87,6 +87,7 @@ async fn v2_tunnels_transfer_data_through_native_relay_with_signed_admission() {
         admission: AdmissionPolicy::SignedToken {
             verifying_key: issuer.public(),
         },
+        traffic_meter: None,
         admin_token: None,
     })
     .await;
@@ -141,6 +142,7 @@ async fn native_relay_admits_query_tokens_displaces_and_shuts_down() {
             admission: AdmissionPolicy::SignedToken {
                 verifying_key: issuer.public(),
             },
+            traffic_meter: None,
             admin_token: Some("diagnostics-test".into()),
         })
         .await;

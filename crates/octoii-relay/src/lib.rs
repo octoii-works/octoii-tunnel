@@ -6,4 +6,4 @@ pub mod protocol;
 #[cfg(target_arch = "wasm32")]
 pub mod worker;
 
-pub use protocol::{AdmissionPolicy, PeerId};
+pub use protocol::{AdmissionPolicy, AdmissionVerifier, PeerId};

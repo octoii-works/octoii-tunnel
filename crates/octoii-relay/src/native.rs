@@ -30,10 +30,16 @@ const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 const SEND_QUEUE: usize = 64;
 
-/// Admission and diagnostics settings for a native relay.
+/// Records relay protocol bytes accepted into a recipient's send queue.
+pub trait TrafficMeter: fmt::Debug + Send + Sync + 'static {
+    fn record_forward(&self, home: &str, from: PeerId, to: PeerId, bytes: usize);
+}
+
+/// Admission, accounting, and diagnostics settings for a native relay.
 #[derive(Default)]
 pub struct Config {
     pub admission: AdmissionPolicy,
+    pub traffic_meter: Option<Arc<dyn TrafficMeter>>,
     /// A Bearer token required for `/peers` when configured. Otherwise only loopback callers can list peers.
     /// Set this when a local reverse proxy forwards the diagnostics route.
     pub admin_token: Option<String>,
@@ -121,7 +127,12 @@ impl Registration<'_> {
         }
         if let Some(target) = peers.get(to) {
             // UDP datagrams may be dropped when a recipient's send queue fills.
-            let _ = target.sender.try_send(frame);
+            let bytes = frame.len();
+            let queued = target.sender.try_send(frame).is_ok();
+            drop(homes);
+            if queued && let Some(meter) = &self.relay.config.traffic_meter {
+                meter.record_forward(self.home, self.peer, *to, bytes);
+            }
             None
         } else {
             Some(protocol::gone(to))

@@ -26,7 +26,7 @@ mod stun;
 pub(crate) use signaling::{Negotiation, SIGNAL_CLOSED, Side};
 
 /// The id of ICE among the endpoint's transports.
-const TRANSPORT: u64 = 0x0069_6365;
+pub(crate) const TRANSPORT: u64 = 0x0069_6365;
 
 /// The reserved ALPN for authenticated ICE signaling.
 pub const ICE_ALPN: &[u8] = b"octoii-tunnel/ice/v1";

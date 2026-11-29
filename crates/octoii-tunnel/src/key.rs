@@ -39,8 +39,7 @@ pub fn save(path: &Path, key: &Keypair) -> io::Result<()> {
     fs::create_dir_all(parent)?;
     let mut file = tempfile::NamedTempFile::new_in(parent)?;
     let mut text = Zeroizing::new(String::with_capacity(64));
-    let bytes = Zeroizing::new(key.to_bytes());
-    for byte in bytes.iter() {
+    for byte in key.as_bytes() {
         write!(text, "{byte:02x}").map_err(io::Error::other)?;
     }
     file.write_all(text.as_bytes())?;

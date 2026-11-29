@@ -1,8 +1,8 @@
-# `octoii-tunnel` v2 Architecture — General-Purpose Key-Addressed P2P Transport Framework
+# `octoii-tunnel` Architecture — General-Purpose Key-Addressed P2P Transport Framework
 
-> **Status**: Finalized v2.0 Architecture Specification  
+> **Wire protocols**: v1 application and ICE ALPNs. The blind relay also supports the upstream iroh-relay v2 subprotocol.
 > **Toolchain**: Rust Edition `2024`, MSRV `1.100`, zero backwards-compatibility constraints  
-> **Foundation**: `iroh 1.5.0` (QUIC + Multipath + Relay + Custom ICE Transport), `str0m` (native WebRTC ICE), browser `RtcPeerConnection` (`wasm32`), Cloudflare Workers Hibernating Durable Objects (`octoii-relay`)
+> **Foundation**: `octoii-net 1.5.0` (iroh backend for QUIC + Multipath + Relay + Custom ICE Transport), `str0m` (native WebRTC ICE), browser `RtcPeerConnection` (`wasm32`), Cloudflare Workers Hibernating Durable Objects (`octoii-relay`)
 
 ---
 
@@ -14,7 +14,7 @@ It is an independent infrastructure pillar alongside `siphon`, `octoii-ai`, and 
 - **Zero product coupling**: `octoii-tunnel` and `octoii-relay` know nothing about Octoii, Siphon, Threads, SyncHub, or application storage.
 - **Deep readiness for Octoii v2**: Designed so `octoii-edge`, `octoii-runtime`, `octoii-daemon`, and native Octara macOS/iOS apps plug directly into `octoii-tunnel` with zero friction:
   - Raw 32-byte Ed25519 `PeerId` / `Keypair` interops at zero cost with `siphon_store::DeviceId` / `SigningKey` (eliminating manual X.509 mTLS certificates and public TCP ports for `RemoteExec` and P2P Siphon Sync).
-  - First-class connection-level **`Authorizer`** + **`Tunnel::disconnect(peer)`** maps directly onto dynamic membership lists like Siphon's `DeviceRoster` (instant revocation of active sessions).
+  - First-class connection-level **`AdmissionPolicy`** + **`Tunnel::disconnect(peer)`** maps directly onto dynamic membership lists like Siphon's `DeviceRoster` (instant revocation of active sessions).
   - Reactive **`Session::watch_path()`** feeds live `Direct` / `ICE` / `Relay` + RTT telemetry directly into 120Hz UIs like Octara.
   - Compiles cleanly on **`aarch64-apple-ios`**, **macOS**, **Linux**, **Windows**, and **`wasm32-unknown-unknown`**.
 
@@ -42,7 +42,7 @@ It is an independent infrastructure pillar alongside `siphon`, `octoii-ai`, and 
 │  · `Tunnel`: single bound endpoint sharing UDP/Direct + Relay + ICE        │
 │  · Built-in internal ICE signaling protocol (`octoii-tunnel/ice/v1`):      │
 │      Trickle SDP/Candidates over a native QUIC bidi stream — ZERO h3/WS!   │
-│  · Multi-ALPN `Router` + connection-level `Authorizer`:                    │
+│  · Multi-ALPN `Router` + connection-level `AdmissionPolicy`:                    │
 │      - Rejects unauthorized peers before handing off to protocol handlers  │
 │      - Tracks active sessions by PeerId for instant `disconnect(peer)`     │
 │  · `Session`:                                                              │
@@ -81,23 +81,23 @@ It is an independent infrastructure pillar alongside `siphon`, `octoii-ai`, and 
 
 ### 3.2 Native QUIC ICE Signaling (`octoii-tunnel/ice/v1`)
 - Previously ICE signaling ran over an HTTP/3 Extended CONNECT WebSocket (`/.octoii/ice`), coupling ICE permanently to HTTP/3.
-- In v2, ICE negotiation runs over a dedicated internal QUIC ALPN **`octoii-tunnel/ice/v1`** (one lightweight framed bidirectional stream carrying SDP Offer/Answer + trickled ICE candidates):
+- ICE negotiation runs over a dedicated internal QUIC ALPN **`octoii-tunnel/ice/v1`** (one lightweight framed bidirectional stream carrying SDP Offer/Answer + trickled ICE candidates):
   - Works identically whether the user's application speaks raw QUIC streams, TCP port forwarding, HTTP/3, or custom binary RPC;
   - Works identically between Native ↔ Native (`str0m`) and Browser (`RtcPeerConnection`) ↔ Native (`str0m`);
-  - Automatically registered on `Router` when ICE is enabled (and respects the exact same `Authorizer` so unauthorized peers cannot exhaust ICE/WebRTC state!).
+  - Automatically registered on `Router` when ICE is enabled (and respects the exact same `AdmissionPolicy` so unauthorized peers cannot exhaust ICE/WebRTC state!).
   - When `Tunnel::connect(addr, alpn)` opens an application session, ICE negotiation kicks off asynchronously in the background via the same `Tunnel` (deduplicated per `PeerId` so opening multiple ALPNs to the same peer only negotiates one ICE data channel!).
 
 ### 3.3 Clean Public API Boundary (No Upstream Leakage)
-- Downstream consumers depend solely on `octoii-tunnel`'s own types:
+- Application protocols use the core transport types:
   - `PeerId([u8; 32])` (display/parse in canonical hex or z32/base32 compatible with Ed25519 keys, plus `from_bytes` / `as_bytes`)
   - `Keypair` (Ed25519 secret key wrapper with `ZeroizeOnDrop`, `from_bytes` / `to_bytes` / `generate` / `peer_id`)
   - `PeerAddr`, `RelayEndpoint`, `Path`, `Via`
   - `Session`, `SendStream`, `RecvStream`, `FramedStream`
-  - `Authorizer`, `AuthDecision`, `Router`, `ProtocolHandler`
-- `iroh` / `iroh-base` remain strictly internal implementation details (with an optional crate-internal or feature-gated escape hatch only for `octoii-tunnel-h3` if needed by `iroh-h3`), allowing seamless upgrades to upstream `iroh` without breaking downstream crates.
+  - `AdmissionPolicy`, `AuthDecision`, `Router`, `ProtocolHandler`
+- The HTTP/3 adapter and packet I/O integrations use explicit backend interfaces.
 
 ### 3.4 Connection-Level Authorization & Instant Revocation
-- `Authorizer` runs immediately when an incoming QUIC connection completes handshake:
+- `AdmissionPolicy` runs immediately when an incoming QUIC connection completes handshake:
   - Evaluates `(peer: PeerId, alpn: &[u8]) -> AuthDecision` (`Allow` | `Deny(reason)`).
   - Denied connections are closed immediately with a standard application error code before any stream is accepted or any ICE offer is processed.
 - `Tunnel` maintains a live registry of active sessions indexed by `PeerId`:
@@ -116,26 +116,62 @@ It is an independent infrastructure pillar alongside `siphon`, `octoii-ai`, and 
      - Generic raw stream API (`TunnelClient` → `open_session(relay, peer, alpn)` → `open_stream()` / `send` / `recv` / `path()`), AND
      - HTTP/3 + WebSocket convenience API (`H3Session::open(relay, peer)` → `request()` / `socket()`) built on `octoii-tunnel-h3`.
 4. **`octoii-relay`** (Pure Blind Datagram Relay):
-   - `protocol.rs`: pure Rust `iroh-relay-v2` / `v1` framing, challenge-response key proof, and optional **`AdmissionPolicy`** (open, static `PeerId` allowlist, or HMAC/Ed25519-signed relay admission token in WebSocket query/header so public relays cannot be abused by strangers!).
+   - `protocol.rs`: pure Rust `iroh-relay-v2` / `v1` framing, challenge-response key proof, and optional **`AdmissionPolicy`** (open, static `PeerId` allowlist, or Ed25519-signed relay admission token in WebSocket query/header so public relays cannot be abused by strangers!).
    - `worker.rs`: Cloudflare Workers Hibernating Durable Object (`Home`), zero in-memory state across hibernation, `/relay`, `/ping` (CORS), `/generate_204`, internal-only `/peers`.
    - `native.rs` + `octoii-relay` binary: self-hostable Tokio + Axum WebSocket relay server running the exact same `protocol.rs` state machine for VPS / on-prem deployments without Cloudflare.
 
 ---
 
-## 4. Upstream `iroh 1.5.0` Strategy
+## 4. Transport extension interfaces
 
-- Target **`iroh = "1.5.0"`**, **`iroh-base = "1.5.0"`**, **`iroh-relay = "1.5.0"`**, and **`iroh-h3 = "0.4.0"`** from `crates.io`.
-- Validate directly with the ICE multipath integration test (`without_direct_paths()`) whether upstream `iroh 1.5.0` opens custom-transport paths dynamically when `AddressLookup` yields an ICE address on an already-connected relayed session:
-  - If upstream `iroh 1.5.0` passes natively: **remove the `octoii-works/iroh` git patch completely** and depend purely on public `crates.io`!
-  - If upstream `iroh 1.5.0` still lacks dynamic custom-transport path opening on an existing session: document the exact gap clearly and keep the minimal rebase patch isolated cleanly in `[patch.crates-io]`.
+Applications can use one or more of these interfaces through `Tunnel::builder` and `Router::builder`. Static relay
+configuration and the default I/O stack work without a plugin. Metering uses the existing connection-close task and reads
+the statistics supplied by QUIC.
+
+| SPI | Integration | Default |
+| --- | --- | --- |
+| `PathScheduler::rank(&self, &PathMetrics) -> (u32, Duration)` | `Builder::path_scheduler` ranks open QUIC paths. `Session::path_metrics()` snapshots RTT, loss, congestion window, bandwidth estimates, and direct interface addresses. `watch_path()` observes the selected path. | `MultipathPolicy` prefers direct UDP, ICE, then relay. The selected path gets a 5 ms advantage among paths in the same tier. |
+| `RelayDirectory::discover(&self, local: PeerId) -> BoxFuture<'_, io::Result<Vec<RelayEndpoint>>>` and `RelayRouter::route(&self, peer: PeerId, relays: &mut Vec<RelayEndpoint>)` | `Builder::relay_directory` loads home relays and credentials before bind. `Builder::relay_router` supplies relay hints for application and ICE signaling dials. Previously learned routes remain eligible for reuse. | `Builder::relays` accepts static URLs, and dials use the relay hints supplied in `PeerAddr`. |
+| `PacketIo::bind(&self) -> io::Result<Box<dyn CustomEndpoint>>` and `TransportTuning` | `Builder::packet_io` registers an encrypted packet transport with batched receive/send support and custom addresses. `Builder::transport_tuning` configures QUIC including the congestion-controller factory. | Native backend UDP, browser ICE, and default QUIC tuning. |
+| `AdmissionPolicy::authorize(&self, peer: PeerId, alpn: &[u8]) -> AuthDecision` and `TrafficMeter::record(&self, peer: PeerId, alpn: &[u8], totals: TrafficTotals)` | `RouterBuilder::admission_policy` checks the authenticated identity before dispatch or ICE negotiation. `Builder::traffic_meter` receives final QUIC datagram byte totals per session. | Authenticated peers are admitted by default. `AllowSet` provides an explicit allowlist, including an empty set that denies all peers. Metering is opt-in. |
+
+The packet I/O and tuning signatures are backend-native and exposed under `octoii_tunnel::backend` for direct
+integration. The crate pins the backend version to keep those signatures aligned. Exchange custom addresses through the
+application and attach them with `PeerAddr::with_custom`. A native extension can replace the default IP transport by
+combining `packet_io` with `without_direct_paths`. The backend uses the smallest segmentation limit across registered
+transports, so a GSO deployment can use `without_ice` when its custom transport handles connectivity. The path scheduler ranks existing paths and the
+backend activates one application path at a time. Prewarming and redundant transmission across paths require additional
+backend capabilities. Relay backbone forwarding is the responsibility of a relay deployment.
+
+Both tunnel and relay admission run after proof of key ownership. A native relay accepts a custom
+`AdmissionVerifier::allows(peer, home, token, unix_seconds)` through `AdmissionPolicy::Custom`, and an optional
+`native::TrafficMeter::record_forward(home, from, to, bytes)` counts successfully queued relay protocol bytes.
+The Worker retains environment-configured admission.
+
+### QUIC stream priorities and framed payloads
+
+`Session::open_bi_with_priority(StreamPriority)` and `open_uni_with_priority(StreamPriority)` set local send
+priority before data is queued. `SendStream::set_priority(StreamPriority)` also configures the response half of an
+accepted bidirectional stream. `Urgent`, `Interactive`, and `Bulk` map to QUIC priorities `1`, `0`, and `-1`.
+ICE signaling uses `Urgent` in both directions. QUIC schedules eligible urgent stream data ahead of bulk data on
+the same connection. Flow control, congestion, datagrams, and other ALPN connections use their own transport rules.
+
+`FramedStream::send` accepts a single `Bytes` or a fragmented `Frame`. `recv` yields an owned `Frame` of
+`Bytes` slices, and `Frame::chunks()` lets an application read or forward them in order. The four-byte big-endian
+length prefix stays unchanged. Only `Frame::into_bytes()` coalesces a fragmented payload. The decoder bounds both
+payload length and retained fragment count.
+
+`PeerId` and `Keypair` expose the 32-byte Ed25519 public key and secret seed via `as_bytes` and `to_bytes`.
+Importing a peer key validates it, and the backend derives its signing key at bind. The transport can be adopted
+independently of `octoii-e2ee`. A future `e2ee` feature can use these byte interfaces after that crate is available.
 
 ---
 
-## 5. How Octoii v2 Integrates `octoii-tunnel` (Reference Pattern)
+## 5. How Octoii Integrates `octoii-tunnel` (Reference Pattern)
 
 Because `octoii-tunnel` stays 100% generic, `octoii-edge` integrates it in ~100 lines:
 - Identity: `Keypair::from_bytes(signing_key.to_bytes())` → `PeerId` equals `siphon_store::DeviceId` bit-for-bit.
-- Admission: `struct RosterAuthorizer(Arc<dyn AuthVerifier>)` implements `octoii_tunnel::Authorizer`; `LocalProfile::revoke_device` calls `tunnel.disconnect(peer_id)`.
+- Admission: `struct RosterAuthorizer(Arc<dyn AuthVerifier>)` implements `octoii_tunnel::AdmissionPolicy`; `LocalProfile::revoke_device` calls `tunnel.disconnect(peer_id)`.
 - Protocols on one `Tunnel`:
   - `b"octoii/sync/v1"` → Siphon `SyncFrame` over `FramedStream` (LAN/ICE direct peer sync)
   - `b"octoii/exec/v1"` → `siphon-sandbox::RemoteFrame` over `FramedStream` (replaces manual TCP + X.509 mTLS!)

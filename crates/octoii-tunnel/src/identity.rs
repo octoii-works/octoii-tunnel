@@ -33,6 +33,12 @@ impl PeerId {
         &self.0
     }
 
+    /// Returns the Ed25519 public key bytes by value.
+    #[must_use]
+    pub const fn to_bytes(self) -> [u8; 32] {
+        self.0
+    }
+
     pub(crate) fn from_iroh(key: net::PublicKey) -> Self {
         Self(*key.as_bytes())
     }
@@ -84,10 +90,9 @@ impl<'de> Deserialize<'de> for PeerId {
 }
 
 /// An Ed25519 keypair backed by a secret seed that is cleared on drop.
-#[derive(Clone)]
-pub struct Keypair(pub(crate) net::SecretKey);
-
-impl ZeroizeOnDrop for Keypair {}
+#[derive(Clone, ZeroizeOnDrop)]
+#[repr(transparent)]
+pub struct Keypair([u8; 32]);
 
 impl fmt::Debug for Keypair {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -99,26 +104,35 @@ impl Keypair {
     /// Generates a keypair using the operating system or browser RNG.
     #[must_use]
     pub fn generate() -> Self {
-        Self(net::SecretKey::generate())
+        Self(net::SecretKey::generate().to_bytes())
     }
 
-    /// Derives the keypair from the 32-byte Ed25519 secret seed.
+    /// Wraps a 32-byte Ed25519 secret seed.
     #[must_use]
-    pub fn from_bytes(bytes: [u8; 32]) -> Self {
-        let bytes = zeroize::Zeroizing::new(bytes);
-        Self(net::SecretKey::from_bytes(&bytes))
+    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    /// Borrows the Ed25519 secret seed.
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
     }
 
     /// Copies the secret seed out of the keypair.
     #[must_use]
-    pub fn to_bytes(&self) -> [u8; 32] {
-        self.0.to_bytes()
+    pub const fn to_bytes(&self) -> [u8; 32] {
+        self.0
     }
 
     /// The public identity of this keypair.
     #[must_use]
     pub fn peer_id(&self) -> PeerId {
-        PeerId::from_iroh(self.0.public())
+        PeerId::from_iroh(self.to_iroh().public())
+    }
+
+    pub(crate) fn to_iroh(&self) -> net::SecretKey {
+        net::SecretKey::from_bytes(self.as_bytes())
     }
 }
 
@@ -180,6 +194,8 @@ pub struct PeerAddr {
     pub peer: PeerId,
     pub relays: Vec<RelayEndpoint>,
     pub direct: Vec<SocketAddr>,
+    #[serde(default)]
+    pub custom: Vec<net_base::CustomAddr>,
 }
 
 impl PeerAddr {
@@ -189,6 +205,7 @@ impl PeerAddr {
             peer,
             relays: Vec::new(),
             direct: Vec::new(),
+            custom: Vec::new(),
         }
     }
 
@@ -204,10 +221,22 @@ impl PeerAddr {
         self
     }
 
+    /// Adds an address for a registered custom packet transport.
+    #[must_use]
+    pub fn with_custom(mut self, addr: net_base::CustomAddr) -> Self {
+        self.custom.push(addr);
+        self
+    }
+
     pub(crate) fn to_iroh(&self) -> net::EndpointAddr {
         let relays = self.relays.iter().map(|relay| net::TransportAddr::Relay(relay.url.clone().into()));
         let direct = self.direct.iter().copied().map(net::TransportAddr::Ip);
-        net::EndpointAddr::from_parts(self.peer.to_iroh(), relays.chain(direct))
+        net::EndpointAddr::from_parts(
+            self.peer.to_iroh(),
+            relays
+                .chain(direct)
+                .chain(self.custom.iter().cloned().map(net::TransportAddr::Custom)),
+        )
     }
 
     pub(crate) fn from_iroh(addr: net::EndpointAddr) -> Self {
@@ -216,6 +245,7 @@ impl PeerAddr {
             match transport {
                 net::TransportAddr::Relay(url) => address.relays.push(RelayEndpoint::new(url.into())),
                 net::TransportAddr::Ip(addr) => address.direct.push(addr),
+                net::TransportAddr::Custom(addr) if addr.id() != crate::ice::TRANSPORT => address.custom.push(addr),
                 _ => {}
             }
         }

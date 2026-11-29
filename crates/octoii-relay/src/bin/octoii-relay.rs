@@ -13,6 +13,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let admission = AdmissionPolicy::from_settings(setting("ADMISSION_KEY")?.as_deref(), setting("ALLOWED_PEERS")?.as_deref())?;
     let config = native::Config {
         admission,
+        traffic_meter: None,
         admin_token: setting("ADMIN_TOKEN")?,
     };
     let listener = tokio::net::TcpListener::bind(bind_addr).await?;

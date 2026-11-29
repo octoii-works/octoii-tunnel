@@ -12,7 +12,8 @@ use futures_util::future::BoxFuture;
 use http_body_util::Full;
 use octoii_relay::native::{self, Config};
 use octoii_tunnel::{
-    AuthDecision, Authorizer, FramedStream, ICE_ALPN, Keypair, Path, PeerId, ProtocolHandler, RelayEndpoint, Router, Session, Tunnel, Via,
+    AdmissionPolicy, AuthDecision, FramedStream, ICE_ALPN, Keypair, Path, PeerId, ProtocolHandler, RelayEndpoint, Router, Session, Tunnel,
+    Via,
 };
 use octoii_tunnel_h3::{Body, H3Handler, Remote, connect_h3};
 use octoii_tunnel_tcp::{TcpClient, TcpForwardHandler};
@@ -29,7 +30,7 @@ struct CountSignaling {
     ice: Arc<AtomicUsize>,
 }
 
-impl Authorizer for CountSignaling {
+impl AdmissionPolicy for CountSignaling {
     fn authorize(&self, peer: PeerId, alpn: &[u8]) -> AuthDecision {
         if peer != self.peer {
             return AuthDecision::Deny("unexpected peer".into());
@@ -49,7 +50,7 @@ impl ProtocolHandler for EchoFrames {
             let (send, recv) = session.accept_bi().await.expect("accept raw stream");
             let mut stream = FramedStream::new(send, recv);
             let frame = stream.recv().await.expect("receive raw frame").expect("frame");
-            stream.send(&frame).await.expect("echo raw frame");
+            stream.send(frame).await.expect("echo raw frame");
             stream.finish().expect("finish raw stream");
             let _ = session.closed().await;
         })
@@ -66,9 +67,9 @@ async fn over_ice(mut paths: watch::Receiver<Option<Path>>) {
 async fn raw_round_trip(session: &Session) {
     let (send, recv) = session.open_bi().await.expect("open raw stream");
     let mut framed = FramedStream::new(send, recv);
-    framed.send(b"framed").await.expect("send raw frame");
+    framed.send(Bytes::from_static(b"framed")).await.expect("send raw frame");
     let answer = framed.recv().await.expect("read raw response").expect("raw response");
-    assert_eq!(answer, b"framed"[..]);
+    assert_eq!(answer.into_bytes(), b"framed"[..]);
 }
 
 async fn tcp_round_trip(session: &Session) {
@@ -116,7 +117,7 @@ async fn run_framework() {
     });
     let ice = Arc::new(AtomicUsize::new(0));
     let router = Router::builder()
-        .authorizer(CountSignaling {
+        .admission_policy(CountSignaling {
             peer,
             ice: Arc::clone(&ice),
         })

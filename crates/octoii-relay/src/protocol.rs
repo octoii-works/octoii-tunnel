@@ -4,6 +4,8 @@
 //! the rest carried as it came, a ping answered with its pong, and a key not here told gone.
 
 use std::collections::HashSet;
+use std::fmt::Debug;
+use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -51,6 +53,11 @@ const TOKEN_DOMAIN: &[u8] = b"octoii-relay admission v1\0";
 /// Encoded length of a relay admission token.
 const TOKEN_LEN: usize = 96;
 
+/// Checks admission after the relay has verified the peer's challenge proof.
+pub trait AdmissionVerifier: Debug + Send + Sync + 'static {
+    fn allows(&self, peer: PeerId, home: &str, token: Option<&str>, unix_seconds: u64) -> bool;
+}
+
 /// Restricts which authenticated peers may use a relay home.
 #[derive(Debug, Default, Clone)]
 pub enum AdmissionPolicy {
@@ -61,6 +68,8 @@ pub enum AdmissionPolicy {
     AllowPeers(HashSet<PeerId>),
     /// Require a signed grant for this peer and home.
     SignedToken { verifying_key: PeerId },
+    /// Delegate admission to an application verifier.
+    Custom(Arc<dyn AdmissionVerifier>),
 }
 
 /// Invalid relay admission settings.
@@ -102,6 +111,7 @@ impl AdmissionPolicy {
         match self {
             Self::Open => true,
             Self::AllowPeers(peers) => peers.contains(peer),
+            Self::Custom(verifier) => verifier.allows(*peer, home, token, now),
             Self::SignedToken { verifying_key } => {
                 let Some(token) = token.filter(|token| token.len() == TOKEN_LEN) else {
                     return false;

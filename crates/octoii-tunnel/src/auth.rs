@@ -18,11 +18,11 @@ pub enum AuthDecision {
 }
 
 /// Authorizes a connection before the router or ICE reads any streams.
-pub trait Authorizer: Send + Sync + 'static {
+pub trait AdmissionPolicy: Send + Sync + 'static {
     fn authorize(&self, peer: PeerId, alpn: &[u8]) -> AuthDecision;
 }
 
-impl<T: Authorizer + ?Sized> Authorizer for Arc<T> {
+impl<T: AdmissionPolicy + ?Sized> AdmissionPolicy for Arc<T> {
     fn authorize(&self, peer: PeerId, alpn: &[u8]) -> AuthDecision {
         (**self).authorize(peer, alpn)
     }
@@ -32,7 +32,7 @@ impl<T: Authorizer + ?Sized> Authorizer for Arc<T> {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct AllowAll;
 
-impl Authorizer for AllowAll {
+impl AdmissionPolicy for AllowAll {
     fn authorize(&self, _peer: PeerId, _alpn: &[u8]) -> AuthDecision {
         AuthDecision::Allow
     }
@@ -64,7 +64,7 @@ impl AllowSet {
     }
 }
 
-impl Authorizer for AllowSet {
+impl AdmissionPolicy for AllowSet {
     fn authorize(&self, peer: PeerId, _alpn: &[u8]) -> AuthDecision {
         if self.0.read().unwrap_or_else(PoisonError::into_inner).contains(&peer) {
             AuthDecision::Allow
