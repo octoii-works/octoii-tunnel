@@ -1,7 +1,7 @@
 [package]
 name = "octoii-relay"
 description = "Blind datagram relay for Octoii Tunnel, hosted on Cloudflare or as a native server"
-version = "0.0.1"
+version = "0.0.2"
 edition.workspace = true
 rust-version.workspace = true
 license-file = "../../LICENSE"

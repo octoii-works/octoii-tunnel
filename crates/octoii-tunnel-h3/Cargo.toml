@@ -1,7 +1,7 @@
 [package]
 name = "octoii-tunnel-h3"
 description = "HTTP/3, Tower services, and RFC 9220 WebSockets over octoii-tunnel"
-version = "0.0.1"
+version = "0.0.2"
 edition.workspace = true
 rust-version.workspace = true
 license-file.workspace = true
